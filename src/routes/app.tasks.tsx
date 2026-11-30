@@ -361,7 +361,10 @@ function TasksPage() {
           ];
 
           return (
-            <>
+            <div className="space-y-4">
+              <div className="text-xs text-muted-foreground px-1">
+                Showing <strong className="text-foreground">{filteredTaskList.length}</strong> task{filteredTaskList.length === 1 ? "" : "s"}
+              </div>
               {groups.map((g) => (
                 <SectionCard
                   key={g.label}
@@ -512,7 +515,7 @@ function TasksPage() {
                   )}
                 </SectionCard>
               ))}
-            </>
+            </div>
           );
         }}
       </DataState>

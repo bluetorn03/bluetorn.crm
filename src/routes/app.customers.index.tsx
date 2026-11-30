@@ -305,6 +305,11 @@ function CustomersPage() {
 
           return (
             <SectionCard bodyClassName="p-0">
+              <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
+                <span className="text-muted-foreground">
+                  Showing <strong className="text-foreground">{rows.length}</strong> customer{rows.length === 1 ? "" : "s"}
+                </span>
+              </div>
               <ul className="divide-border divide-y">
                 {rows.map((c) => (
                   <li key={c.id} className="hover:bg-accent/40 transition-colors">

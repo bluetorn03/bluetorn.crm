@@ -214,7 +214,11 @@ function PipelinePage() {
           }));
 
           return (
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+            <div className="space-y-3">
+              <div className="text-xs text-muted-foreground px-1">
+                Showing <strong className="text-foreground">{filteredLeads.length}</strong> deal{filteredLeads.length === 1 ? "" : "s"}
+              </div>
+              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
               {columns.map((col) => {
                 const totalValue = col.items.reduce(
                   (sum, item) => sum + (Number(item.budget) || 0),
@@ -375,8 +379,9 @@ function PipelinePage() {
               </div>
             );
           })}
-        </div>
-      );
+              </div>
+            </div>
+          );
         }}
       </DataState>
     </div>
