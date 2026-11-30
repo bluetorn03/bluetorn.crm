@@ -11,6 +11,8 @@ import {
   MoreVertical,
   Calendar,
   UserCheck,
+  Search,
+  X,
 } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
 import { SectionCard } from "@/components/common/SectionCard";
@@ -36,7 +38,7 @@ import {
   type Task,
 } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
-import { formatDate, formatTime } from "@/lib/format";
+import { formatDate, formatTime, parseDbUtcTimestamp } from "@/lib/format";
 import { getOverdueDays } from "@/lib/date-utils";
 import { TaskDialog } from "@/components/crm/TaskDialog";
 import { AssignTaskDialog } from "@/components/crm/AssignTaskDialog";
@@ -55,7 +57,8 @@ export const Route = createFileRoute("/app/tasks")({
 });
 
 function TasksPage() {
-  const { workspace, user, role, dbRole } = useSession();
+  const { workspace, user, role, dbRole, can } = useSession();
+  const canFilterAssignee = can("view.allRecords");
   const queryClient = useQueryClient();
 
   const canAssign =
@@ -71,6 +74,38 @@ function TasksPage() {
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [assigningTask, setAssigningTask] = useState<Task | null>(null);
 
+  // Live filter states
+  const [q, setQ] = useState("");
+  const [priorityFilter, setPriorityFilter] = useState("all");
+  const [assignedFilter, setAssignedFilter] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+
+  const filterTask = (t: Task) => {
+    if (q) {
+      const qLower = q.toLowerCase();
+      const matchTitle = t.title.toLowerCase().includes(qLower);
+      const matchDesc = (t.description || "").toLowerCase().includes(qLower);
+      if (!matchTitle && !matchDesc) return false;
+    }
+    if (priorityFilter !== "all" && t.priority !== priorityFilter) {
+      return false;
+    }
+    if (canFilterAssignee && assignedFilter !== "all") {
+      if (assignedFilter === "unassigned" && t.assigned_to) return false;
+      if (assignedFilter !== "unassigned" && t.assigned_to !== assignedFilter) return false;
+    }
+    if (dateFrom || dateTo) {
+      const targetDate = t.due_at || t.created_at;
+      const ts = parseDbUtcTimestamp(targetDate);
+      if (!ts) return false;
+      const dateStr = ts.toISOString().slice(0, 10);
+      if (dateFrom && dateStr < dateFrom) return false;
+      if (dateTo && dateStr > dateTo) return false;
+    }
+    return true;
+  };
+
   const tasksQuery = useQuery({
     queryKey: qk.tasks(workspace.id),
     queryFn: () => listTasks(workspace.id),
@@ -80,7 +115,7 @@ function TasksPage() {
   const membersQuery = useQuery({
     queryKey: qk.members(workspace.id),
     queryFn: () => listMembers(workspace.id),
-    enabled: !!workspace.id,
+    enabled: !!workspace.id && canFilterAssignee,
   });
   const memberMap = new Map((membersQuery.data ?? []).map((m) => [m.id, m.full_name]));
 
@@ -194,13 +229,99 @@ function TasksPage() {
         </Button>
       </form>
 
+      {/* Tasks Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-0 flex-1 sm:max-w-xs">
+          <Search className="text-muted-foreground absolute top-2.5 left-3 h-4 w-4" />
+          <Input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Search tasks..."
+            className="pl-9 h-9 text-xs"
+          />
+        </div>
+
+        {/* Priority Filter */}
+        <select
+          value={priorityFilter}
+          onChange={(e) => setPriorityFilter(e.target.value)}
+          className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+        >
+          <option value="all">All Priorities</option>
+          <option value="High">High</option>
+          <option value="Medium">Medium</option>
+          <option value="Low">Low</option>
+        </select>
+
+        {/* Assignee Filter - Visible only to users with view.allRecords permission (Owner/Admin or authorized roles) */}
+        {canFilterAssignee && (
+          <select
+            value={assignedFilter}
+            onChange={(e) => setAssignedFilter(e.target.value)}
+            className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          >
+            <option value="all">All Assignees</option>
+            <option value="unassigned">Unassigned</option>
+            {(membersQuery.data ?? []).map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.full_name}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {/* Date range filter: From */}
+        <div className="flex items-center gap-1">
+          <label className="text-muted-foreground text-xs whitespace-nowrap">From</label>
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(e) => {
+              setDateFrom(e.target.value);
+              if (dateTo && e.target.value && dateTo < e.target.value) setDateTo("");
+            }}
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          />
+        </div>
+
+        {/* Date range filter: To */}
+        <div className="flex items-center gap-1">
+          <label className="text-muted-foreground text-xs whitespace-nowrap">To</label>
+          <input
+            type="date"
+            value={dateTo}
+            min={dateFrom || undefined}
+            onChange={(e) => setDateTo(e.target.value)}
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          />
+        </div>
+
+        {/* Reset button */}
+        {(dateFrom || dateTo || priorityFilter !== "all" || (canFilterAssignee && assignedFilter !== "all") || q) && (
+          <button
+            onClick={() => {
+              setDateFrom("");
+              setDateTo("");
+              setPriorityFilter("all");
+              setAssignedFilter("all");
+              setQ("");
+            }}
+            className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+          >
+            Reset Filters
+            <X className="h-3 w-3 ml-0.5" />
+          </button>
+        )}
+      </div>
+
       <DataState query={tasksQuery} loadingLabel="Loading tasks…">
         {(taskList) => {
+          const filteredTaskList = taskList.filter(filterTask);
           const now = new Date();
           const todayStr = now.toDateString();
           const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-          const open = taskList.filter((t) => t.status === "Open" || t.status === "In Progress");
+          const open = filteredTaskList.filter((t) => t.status === "Open" || t.status === "In Progress");
 
           const overdue = open.filter((t) => t.due_at && new Date(t.due_at) < todayStart);
           const overdueIds = new Set(overdue.map((t) => t.id));
@@ -234,7 +355,7 @@ function TasksPage() {
             },
             {
               label: "Completed",
-              items: taskList.filter((t) => t.status === "Completed"),
+              items: filteredTaskList.filter((t) => t.status === "Completed"),
               isOverdue: false,
             },
           ];

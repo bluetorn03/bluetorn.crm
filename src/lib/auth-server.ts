@@ -454,6 +454,9 @@ export const PERMISSION_ALIASES: Record<string, string[]> = {
     "manage_settings",
   ],
   "manage.team": ["manage.team", "team.manage", "manage_team", "settings.team.manage"],
+  "view.allRecords": ["view.allRecords", "view.all_records", "records.view_all"],
+  "view.reports": ["view.reports", "view_reports", "reports.view"],
+  "manage.properties": ["manage.properties", "properties.manage"],
 };
 
 /**
@@ -490,5 +493,21 @@ export async function assertPermission(
 
   if (!row) {
     throw new Error(`FORBIDDEN: You do not have '${permission}' permission.`);
+  }
+}
+
+/**
+ * Safe server-side permission check returning boolean without throwing.
+ */
+export async function checkPermission(
+  context: { userId: string; workspaceId: string | null; role: string },
+  permission: string,
+  targetWorkspaceId?: string,
+): Promise<boolean> {
+  try {
+    await assertPermission(context, permission, targetWorkspaceId);
+    return true;
+  } catch {
+    return false;
   }
 }
