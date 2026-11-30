@@ -67,7 +67,8 @@ export const Route = createFileRoute("/app/leads/")({
 });
 
 function LeadsPage() {
-  const { workspace, user, role, dbRole } = useSession();
+  const { workspace, user, role, dbRole, can } = useSession();
+  const canFilterAssignee = can("view.allRecords");
 
   const canAssign =
     role === "Owner" ||
@@ -86,6 +87,7 @@ function LeadsPage() {
   // Date range filter: from / to as YYYY-MM-DD strings (empty = no filter)
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [assignedFilter, setAssignedFilter] = useState("all");
 
   // Active dialog states
   const [assigningLead, setAssigningLead] = useState<Lead | null>(null);
@@ -111,6 +113,10 @@ function LeadsPage() {
       if (status !== "All" && l.status !== status) return false;
       if (!l.name.toLowerCase().includes(q.toLowerCase())) return false;
       if (activeSourceKey && getLeadSourceStableKey(l) !== activeSourceKey) return false;
+      if (canFilterAssignee && assignedFilter !== "all") {
+        if (assignedFilter === "unassigned" && l.assigned_to) return false;
+        if (assignedFilter !== "unassigned" && l.assigned_to !== assignedFilter) return false;
+      }
       if (dateFrom || dateTo) {
         const ts = parseDbUtcTimestamp(l.received_at || l.created_at);
         if (!ts) return false;
@@ -164,7 +170,8 @@ function LeadsPage() {
     queryFn: () => listMembers(workspace.id),
     enabled: !!workspace.id,
   });
-  const memberMap = new Map((membersQuery.data ?? []).map((m) => [m.id, m.full_name]));
+  const members = membersQuery.data ?? [];
+  const memberMap = new Map(members.map((m) => [m.id, m.full_name]));
 
   const getLeadSourceStableKey = (lead: Lead): string => {
     if (lead.source_stable_key) return lead.source_stable_key;
@@ -323,25 +330,38 @@ function LeadsPage() {
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder="Search leads by name..."
-            className="pl-9"
+            className="pl-9 h-9 text-xs"
           />
         </div>
-        <div className="flex flex-wrap gap-1">
-          {["All", ...leadStatuses].map((s) => (
-            <button
-              key={s}
-              onClick={() => setStatus(s)}
-              className={
-                "rounded-full border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer " +
-                (status === s
-                  ? "bg-primary text-primary-foreground border-primary"
-                  : "border-border text-muted-foreground hover:text-foreground")
-              }
-            >
+
+        {/* Status Filter */}
+        <select
+          value={status}
+          onChange={(e) => setStatus(e.target.value)}
+          className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+        >
+          <option value="All">All Statuses</option>
+          {leadStatuses.map((s) => (
+            <option key={s} value={s}>
               {s}
-            </button>
+            </option>
           ))}
-        </div>
+        </select>
+
+        {/* Assignee Filter - Visible only to users with view.allRecords permission (Owner/Admin or authorized roles) */}
+        {canFilterAssignee && (
+          <select
+            value={assignedFilter}
+            onChange={(e) => setAssignedFilter(e.target.value)}
+            className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          >
+            <option value="all">All Owners</option>
+            <option value="unassigned">Unassigned</option>
+            {members.map((m) => (
+              <option key={m.id} value={m.id}>{m.full_name}</option>
+            ))}
+          </select>
+        )}
 
         {/* Date range filter: From */}
         <div className="flex items-center gap-1">
@@ -354,7 +374,7 @@ function LeadsPage() {
               // Clamp: if dateTo is before new dateFrom, clear dateTo
               if (dateTo && e.target.value && dateTo < e.target.value) setDateTo("");
             }}
-            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
           />
         </div>
 
@@ -366,20 +386,9 @@ function LeadsPage() {
             value={dateTo}
             min={dateFrom || undefined}
             onChange={(e) => setDateTo(e.target.value)}
-            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
           />
         </div>
-
-        {/* Clear date filter button — visible only when a date is set */}
-        {(dateFrom || dateTo) && (
-          <button
-            onClick={() => { setDateFrom(""); setDateTo(""); }}
-            className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
-          >
-            Date filter
-            <X className="h-3 w-3 ml-0.5" />
-          </button>
-        )}
 
         {/* Active source filter indicator */}
         {activeSourceName && (
@@ -388,9 +397,28 @@ function LeadsPage() {
               setActiveSourceKey(null);
               setActiveSourceName(null);
             }}
-            className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer h-9"
           >
             Source: {activeSourceName}
+            <X className="h-3 w-3 ml-0.5" />
+          </button>
+        )}
+
+        {/* Reset button */}
+        {(dateFrom || dateTo || (canFilterAssignee && assignedFilter !== "all") || status !== "All" || activeSourceName || q) && (
+          <button
+            onClick={() => {
+              setDateFrom("");
+              setDateTo("");
+              setStatus("All");
+              setAssignedFilter("all");
+              setActiveSourceKey(null);
+              setActiveSourceName(null);
+              setQ("");
+            }}
+            className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+          >
+            Reset Filters
             <X className="h-3 w-3 ml-0.5" />
           </button>
         )}
@@ -403,6 +431,10 @@ function LeadsPage() {
             if (status !== "All" && l.status !== status) return false;
             if (!l.name.toLowerCase().includes(q.toLowerCase())) return false;
             if (activeSourceKey && getLeadSourceStableKey(l) !== activeSourceKey) return false;
+            if (canFilterAssignee && assignedFilter !== "all") {
+              if (assignedFilter === "unassigned" && l.assigned_to) return false;
+              if (assignedFilter !== "unassigned" && l.assigned_to !== assignedFilter) return false;
+            }
             if (dateFrom || dateTo) {
               const ts = parseDbUtcTimestamp(l.received_at || l.created_at);
               if (!ts) return false;
@@ -426,6 +458,11 @@ function LeadsPage() {
 
           return (
             <SectionCard bodyClassName="p-0">
+              <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
+                <span className="text-muted-foreground">
+                  Showing <strong className="text-foreground">{rows.length}</strong> lead{rows.length === 1 ? "" : "s"}
+                </span>
+              </div>
               <ul className="divide-border divide-y">
                 {rows.map((l) => (
                   <li key={l.id} className="hover:bg-accent/40 transition-colors">

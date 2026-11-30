@@ -1,5 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
-import { requireMySqlAuth, assertPermission } from "./auth-server.ts";
+import { requireMySqlAuth, assertPermission, checkPermission } from "./auth-server.ts";
 import { query, queryOne, execute, transaction, uuid } from "./db.ts";
 import { getDefaultQuickAddDueDateTime } from "./date-utils.ts";
 import { calculateLeadScore } from "./lead-scoring.ts";
@@ -778,7 +778,13 @@ export async function listLeadsCore(
   data: { workspaceId: string },
 ): Promise<Lead[]> {
   const wsId = getTargetWorkspaceId(data.workspaceId, context);
-  const ef = employeeFilter(context, "l.assigned_to", "l.created_by");
+  let ef = employeeFilter(context, "l.assigned_to", "l.created_by");
+  if (isEmployee(context) && ef.sql) {
+    const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+    if (canViewAll) {
+      ef = { sql: "", params: [] };
+    }
+  }
   return query<Lead>(
     `SELECT ${LEAD_SELECT_COLS} FROM ${LEAD_FROM_JOINS} WHERE l.workspace_id = ?${ef.sql} ORDER BY l.received_at DESC`,
     [wsId, ...ef.params],
@@ -1808,7 +1814,13 @@ export const listTasksFn = createServerFn({ method: "GET" })
   .validator((input: { workspaceId: string }) => input)
   .handler(async ({ data, context }): Promise<Task[]> => {
     const wsId = getTargetWorkspaceId(data.workspaceId, context);
-    const ef = employeeFilter(context);
+    let ef = employeeFilter(context);
+    if (isEmployee(context) && ef.sql) {
+      const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+      if (canViewAll) {
+        ef = { sql: "", params: [] };
+      }
+    }
     return query<Task>(
       `SELECT * FROM tasks WHERE workspace_id = ?${ef.sql} ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at ASC`,
       [wsId, ...ef.params],

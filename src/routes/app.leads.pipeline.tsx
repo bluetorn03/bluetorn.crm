@@ -1,22 +1,23 @@
 import { useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, CalendarClock, ChevronRight, ListFilter, Plus, Sparkles } from "lucide-react";
+import { ArrowRight, CalendarClock, ChevronRight, ListFilter, Plus, Search, Sparkles, X } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
 import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { DataState } from "@/components/common/DataState";
 import { EmptyState } from "@/components/common/EmptyState";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { listLeads, updateLead, logLeadActivity, leadStatuses, qk, type Lead } from "@/lib/crm-api";
+import { listLeads, listMembers, updateLead, logLeadActivity, leadStatuses, qk, type Lead } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
-import { formatDateTime, formatMoney } from "@/lib/format";
+import { formatDateTime, formatMoney, parseDbUtcTimestamp } from "@/lib/format";
 import { AddLeadDialog } from "@/components/crm/AddLeadDialog";
 import { toast } from "sonner";
 
@@ -35,17 +36,53 @@ export const Route = createFileRoute("/app/leads/pipeline")({
 const pipelineStages = leadStatuses.filter((s) => s !== "Lost");
 
 function PipelinePage() {
-  const { workspace, user } = useSession();
+  const { workspace, user, can } = useSession();
+  const canFilterAssignee = can("view.allRecords");
   const queryClient = useQueryClient();
   const [addOpen, setAddOpen] = useState(false);
   const [draggedLead, setDraggedLead] = useState<{ id: string; currentStage: string } | null>(null);
   const [dragOverStage, setDragOverStage] = useState<string | null>(null);
+
+  // Live filter states
+  const [q, setQ] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [assignedFilter, setAssignedFilter] = useState("all");
 
   const leadsQuery = useQuery({
     queryKey: qk.leads(workspace.id),
     queryFn: () => listLeads(workspace.id),
     enabled: !!workspace.id,
   });
+
+  const membersQuery = useQuery({
+    queryKey: qk.members(workspace.id),
+    queryFn: () => listMembers(workspace.id),
+    enabled: !!workspace.id && canFilterAssignee,
+  });
+  const members = membersQuery.data ?? [];
+
+  const filterLead = (l: Lead) => {
+    if (q) {
+      const qLower = q.toLowerCase();
+      const matchesName = l.name.toLowerCase().includes(qLower);
+      const matchesReq = (l.requirement || "").toLowerCase().includes(qLower);
+      const matchesSource = (l.source || "").toLowerCase().includes(qLower);
+      if (!matchesName && !matchesReq && !matchesSource) return false;
+    }
+    if (canFilterAssignee && assignedFilter !== "all") {
+      if (assignedFilter === "unassigned" && l.assigned_to) return false;
+      if (assignedFilter !== "unassigned" && l.assigned_to !== assignedFilter) return false;
+    }
+    if (dateFrom || dateTo) {
+      const ts = parseDbUtcTimestamp(l.received_at || l.created_at);
+      if (!ts) return false;
+      const dateStr = ts.toISOString().slice(0, 10);
+      if (dateFrom && dateStr < dateFrom) return false;
+      if (dateTo && dateStr > dateTo) return false;
+    }
+    return true;
+  };
 
   const moveStageMutation = useMutation({
     mutationFn: async ({
@@ -98,15 +135,90 @@ function PipelinePage() {
 
       <AddLeadDialog open={addOpen} onOpenChange={setAddOpen} />
 
+      {/* Pipeline Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-0 flex-1 sm:max-w-xs">
+          <Search className="text-muted-foreground absolute top-2.5 left-3 h-4 w-4" />
+          <Input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Search deals by name, requirement..."
+            className="pl-9 h-9 text-xs"
+          />
+        </div>
+
+        {/* Assignee Filter - Visible only to users with view.allRecords permission (Owner/Admin or authorized roles) */}
+        {canFilterAssignee && (
+          <select
+            value={assignedFilter}
+            onChange={(e) => setAssignedFilter(e.target.value)}
+            className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          >
+            <option value="all">All Owners</option>
+            <option value="unassigned">Unassigned</option>
+            {members.map((m) => (
+              <option key={m.id} value={m.id}>{m.full_name}</option>
+            ))}
+          </select>
+        )}
+
+        {/* Date range filter: From */}
+        <div className="flex items-center gap-1">
+          <label className="text-muted-foreground text-xs whitespace-nowrap">From</label>
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(e) => {
+              setDateFrom(e.target.value);
+              if (dateTo && e.target.value && dateTo < e.target.value) setDateTo("");
+            }}
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          />
+        </div>
+
+        {/* Date range filter: To */}
+        <div className="flex items-center gap-1">
+          <label className="text-muted-foreground text-xs whitespace-nowrap">To</label>
+          <input
+            type="date"
+            value={dateTo}
+            min={dateFrom || undefined}
+            onChange={(e) => setDateTo(e.target.value)}
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          />
+        </div>
+
+        {/* Reset button */}
+        {(dateFrom || dateTo || (canFilterAssignee && assignedFilter !== "all") || q) && (
+          <button
+            onClick={() => {
+              setDateFrom("");
+              setDateTo("");
+              setAssignedFilter("all");
+              setQ("");
+            }}
+            className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+          >
+            Reset Filters
+            <X className="h-3 w-3 ml-0.5" />
+          </button>
+        )}
+      </div>
+
       <DataState query={leadsQuery} loadingLabel="Loading pipeline deals…">
         {(leads) => {
+          const filteredLeads = leads.filter(filterLead);
           const columns = pipelineStages.map((stage) => ({
             stage,
-            items: leads.filter((l) => l.status === stage),
+            items: filteredLeads.filter((l) => l.status === stage),
           }));
 
           return (
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+            <div className="space-y-3">
+              <div className="text-xs text-muted-foreground px-1">
+                Showing <strong className="text-foreground">{filteredLeads.length}</strong> deal{filteredLeads.length === 1 ? "" : "s"}
+              </div>
+              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
               {columns.map((col) => {
                 const totalValue = col.items.reduce(
                   (sum, item) => sum + (Number(item.budget) || 0),
@@ -267,8 +379,9 @@ function PipelinePage() {
               </div>
             );
           })}
-        </div>
-      );
+              </div>
+            </div>
+          );
         }}
       </DataState>
     </div>

@@ -1276,6 +1276,24 @@ function EditEmployeeDialog({
 
 const SECURITY_PERMISSIONS: { id: string; label: string; description: string }[] = [
   {
+    id: "view.allRecords",
+    label: "View & Filter Team Records",
+    description:
+      "Access leads, deals, and tasks across all team members, and filter by deal owner/assignee",
+  },
+  {
+    id: "view.reports",
+    label: "View Reports & Analytics",
+    description:
+      "Access workspace business reports, performance metrics, and team conversion analytics",
+  },
+  {
+    id: "manage.properties",
+    label: "Manage Properties",
+    description:
+      "Create, edit, and manage property catalog inventory and unit configurations",
+  },
+  {
     id: "view_audit_logs",
     label: "View Audit Logs",
     description:
@@ -1471,7 +1489,7 @@ function PermissionsDialog({
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                   <Shield className="h-3.5 w-3.5 text-primary" />
-                  <span>Administration & Compliance</span>
+                  <span>Administration & Team Access</span>
                 </div>
                 {SECURITY_PERMISSIONS.map((p) => {
                   const isChecked = selected.includes(p.id);

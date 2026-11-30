@@ -214,7 +214,11 @@ function PropertiesPage() {
           }
 
           return (
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <div className="space-y-3">
+              <div className="text-xs text-muted-foreground px-1">
+                Showing <strong className="text-foreground">{rows.length}</strong> propert{rows.length === 1 ? "y" : "ies"}
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               {rows.map((p) => (
                 <div
                   key={p.id}
@@ -312,6 +316,7 @@ function PropertiesPage() {
                   </Link>
                 </div>
               ))}
+              </div>
             </div>
           );
         }}
