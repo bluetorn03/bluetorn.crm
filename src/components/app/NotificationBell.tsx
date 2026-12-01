@@ -58,13 +58,15 @@ export function NotificationBell() {
   const countQuery = useQuery({
     queryKey: qk.notificationCount(),
     queryFn: getUnreadNotificationCount,
-    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 60000),
+    staleTime: 45 * 1000,
+    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 90000),
   });
 
   const listQuery = useQuery({
     queryKey: qk.notifications(),
     queryFn: () => listNotifications(50),
     enabled: open,
+    staleTime: 30 * 1000,
   });
 
   const invalidateNotifications = () => {

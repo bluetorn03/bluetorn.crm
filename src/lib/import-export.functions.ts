@@ -71,19 +71,46 @@ export const checkDuplicatesBatchFn = createServerFn({ method: "POST" })
       }
     }
 
+    if (phoneMap.size === 0 && emailMap.size === 0) {
+      return { matches: {} };
+    }
+
     const matches: Record<string, ExistingContactMatch> = {};
     const table = data.entityType === "lead" ? "leads" : "customers";
 
-    // Query active records with assigned profile info
-    const existingRows = await query<any>(
-      `SELECT t.id, t.name, t.phone, t.email, t.assigned_to,
+    const sqlBase = `SELECT t.id, t.name, t.phone, t.email, t.assigned_to,
               p.full_name as assigned_name, r.role as assigned_role
        FROM ${table} t
        LEFT JOIN profiles p ON t.assigned_to = p.id
        LEFT JOIN user_roles r ON p.id = r.user_id AND r.workspace_id = t.workspace_id
-       WHERE t.workspace_id = ?`,
-      [wsId],
-    );
+       WHERE t.workspace_id = ?`;
+
+    let existingRows: any[];
+    const phoneKeys = Array.from(phoneMap.keys());
+    const emailKeys = Array.from(emailMap.keys());
+
+    // Scope small form/batch checks in SQL instead of loading every workspace contact
+    if (phoneKeys.length <= 20 && emailKeys.length <= 20) {
+      const orClauses: string[] = [];
+      const params: unknown[] = [wsId];
+
+      for (const phoneNorm of phoneKeys) {
+        const tail = phoneNorm.slice(-6);
+        orClauses.push(
+          "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(t.phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '/', '') LIKE ?",
+        );
+        params.push(`%${tail}%`);
+      }
+
+      if (emailKeys.length > 0) {
+        orClauses.push(`LOWER(TRIM(t.email)) IN (${emailKeys.map(() => "?").join(", ")})`);
+        params.push(...emailKeys);
+      }
+
+      existingRows = await query<any>(`${sqlBase} AND (${orClauses.join(" OR ")})`, params);
+    } else {
+      existingRows = await query<any>(sqlBase, [wsId]);
+    }
 
     for (const row of existingRows) {
       let matchedTempIds: string[] = [];

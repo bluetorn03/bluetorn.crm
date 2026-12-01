@@ -7,40 +7,55 @@
  * - Batch deletion safe for large message counts
  * - NEVER touches audit logs or other CRM tables
  */
-import { execute, queryOne } from "./db.ts";
+import { execute, withAdvisoryLock } from "./db.ts";
 
 export interface CleanupResult {
   deletedCount: number;
   durationMs: number;
   timestamp: string;
+  skipped?: boolean;
 }
 
 /**
  * Deletes all chat messages whose `expires_at <= NOW()`.
- * Uses batch deletion with LIMIT to avoid locking the MySQL table during high load.
+ * Uses batch deletion with LIMIT to avoid locking the MySQL table during high load,
+ * plus a non-blocking advisory lock so multi-worker deployments do not duplicate runs.
  */
 export async function cleanupExpiredChatMessages(batchSize = 1000): Promise<CleanupResult> {
   const start = Date.now();
-  let totalDeleted = 0;
 
   try {
-    while (true) {
-      // Indexed by idx_chat_msg_expires
-      const result = await execute(
-        "DELETE FROM chat_messages WHERE expires_at <= UTC_TIMESTAMP() LIMIT ?",
-        [batchSize],
-      );
+    const lockOutcome = await withAdvisoryLock("bt_chat_cleanup", async () => {
+      let totalDeleted = 0;
+      while (true) {
+        // Indexed by idx_chat_msg_expires
+        const result = await execute(
+          "DELETE FROM chat_messages WHERE expires_at <= UTC_TIMESTAMP() LIMIT ?",
+          [batchSize],
+        );
 
-      const count = result.affectedRows ?? 0;
-      totalDeleted += count;
+        const count = result.affectedRows ?? 0;
+        totalDeleted += count;
 
-      // If fewer rows than batchSize were deleted, all expired records have been cleaned up
-      if (count < batchSize) {
-        break;
+        // If fewer rows than batchSize were deleted, all expired records have been cleaned up
+        if (count < batchSize) {
+          break;
+        }
       }
-    }
+      return totalDeleted;
+    });
 
     const durationMs = Date.now() - start;
+    if (!lockOutcome.acquired) {
+      return {
+        deletedCount: 0,
+        durationMs,
+        skipped: true,
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    const totalDeleted = lockOutcome.result;
     if (totalDeleted > 0) {
       console.log(
         `[Chat Retention Cleanup] Deleted ${totalDeleted} expired messages in ${durationMs}ms.`,

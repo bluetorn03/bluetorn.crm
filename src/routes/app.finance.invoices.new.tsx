@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { createFileRoute, Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import { ArrowLeft, Building2, FileText, Loader2, Plus, Trash2, User } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
 import { SectionCard } from "@/components/common/SectionCard";
@@ -22,6 +21,7 @@ import {
 import {
   listCustomers,
   listLeads,
+  listMembers,
   listProperties,
   nextInvoiceNumber,
   saveInvoice,
@@ -29,7 +29,6 @@ import {
   qk,
   type InvoiceLineInput,
 } from "@/lib/crm-api";
-import { getWorkspaceMembersFn } from "@/lib/settings.functions";
 import { useSession } from "@/hooks/use-session";
 import { formatMoney } from "@/lib/format";
 import { MoneyInput } from "@/components/common/MoneyInput";
@@ -96,7 +95,6 @@ function NewInvoiceContent() {
   const { workspace, user } = useSession();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const getMembers = useServerFn(getWorkspaceMembersFn);
 
   // Edit mode param detection from search query (?edit=<invoiceId>)
   const editId = useRouterState({
@@ -133,8 +131,8 @@ function NewInvoiceContent() {
   });
 
   const membersQuery = useQuery({
-    queryKey: ["workspace-members", workspace.id],
-    queryFn: () => getMembers({ data: { workspaceId: workspace.id } }),
+    queryKey: qk.members(workspace.id),
+    queryFn: () => listMembers(workspace.id),
     enabled: !!workspace.id,
   });
 
@@ -614,7 +612,8 @@ function NewInvoiceContent() {
                 <SelectContent>
                   {(membersQuery.data ?? []).map((m) => (
                     <SelectItem key={m.id} value={m.id}>
-                      {m.full_name} ({m.user_code})
+                      {m.full_name}
+                      {m.user_code ? ` (${m.user_code})` : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>

@@ -7,9 +7,15 @@ export const getRouter = () => {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
-        staleTime: 30 * 1000,
+        staleTime: 2 * 60 * 1000,
         refetchOnWindowFocus: false,
-        retry: 1,
+        retry: (failureCount, error) => {
+          if (failureCount >= 1) return false;
+          const msg = error instanceof Error ? error.message : String(error ?? "");
+          // Never retry auth, permission, not-found, or input validation errors
+          if (/unauthorized|forbidden|not found|invalid|required/i.test(msg)) return false;
+          return true;
+        },
       },
     },
     mutationCache: new MutationCache({

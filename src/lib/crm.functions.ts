@@ -41,7 +41,13 @@ import type {
 import { assertCustomFieldsUnique } from "./custom-fields.functions";
 
 export type { InvoiceLineInput, LeadOption, LeadOptionType };
-export type Member = { id: string; full_name: string; email: string | null; is_active: boolean };
+export type Member = {
+  id: string;
+  user_code?: string | null;
+  full_name: string;
+  email: string | null;
+  is_active: boolean;
+};
 
 /* -------------------------------- members --------------------------------- */
 
@@ -50,7 +56,7 @@ export const listMembersFn = createServerFn({ method: "GET" })
   .validator((input: { workspaceId: string }) => input)
   .handler(async ({ data }): Promise<Member[]> => {
     return query<Member>(
-      "SELECT id, full_name, email, is_active FROM profiles WHERE workspace_id = ? ORDER BY full_name",
+      "SELECT id, user_code, full_name, email, is_active FROM profiles WHERE workspace_id = ? ORDER BY full_name",
       [data.workspaceId],
     );
   });
@@ -3584,6 +3590,27 @@ export const deletePlanFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+const PUBLIC_PROMO_TTL_MS = 5 * 60 * 1000;
+let _publicPromosCache: { rows: PromoMedia[]; expiresAt: number } | null = null;
+
+function invalidatePublicPromoCache(): void {
+  _publicPromosCache = null;
+}
+
+export const getPublicPromoMediaFn = createServerFn({ method: "GET" }).handler(
+  async (): Promise<PromoMedia[]> => {
+    const now = Date.now();
+    if (_publicPromosCache && _publicPromosCache.expiresAt > now) {
+      return _publicPromosCache.rows;
+    }
+    const rows = await query<PromoMedia>(
+      "SELECT * FROM promo_media WHERE is_active = 1 ORDER BY priority, created_at",
+    );
+    _publicPromosCache = { rows, expiresAt: now + PUBLIC_PROMO_TTL_MS };
+    return rows;
+  },
+);
+
 export const listPromoMediaFn = createServerFn({ method: "GET" })
   .middleware([requireMySqlAuth])
   .handler(async (): Promise<PromoMedia[]> => {
@@ -3610,6 +3637,7 @@ export const createPromoMediaFn = createServerFn({ method: "POST" })
         data.is_active !== false ? 1 : 0,
       ],
     );
+    invalidatePublicPromoCache();
     return (await queryOne<PromoMedia>("SELECT * FROM promo_media WHERE id = ?", [id]))!;
   });
 
@@ -3632,6 +3660,7 @@ export const updatePromoMediaFn = createServerFn({ method: "POST" })
       return (await queryOne<PromoMedia>("SELECT * FROM promo_media WHERE id = ?", [data.id]))!;
     vals.push(data.id);
     await execute(`UPDATE promo_media SET ${sets.join(", ")} WHERE id = ?`, vals);
+    invalidatePublicPromoCache();
     return (await queryOne<PromoMedia>("SELECT * FROM promo_media WHERE id = ?", [data.id]))!;
   });
 
@@ -3640,6 +3669,7 @@ export const deletePromoMediaFn = createServerFn({ method: "POST" })
   .validator((input: { id: string }) => input)
   .handler(async ({ data }) => {
     await execute("DELETE FROM promo_media WHERE id = ?", [data.id]);
+    invalidatePublicPromoCache();
     return { ok: true };
   });
 
@@ -4088,10 +4118,31 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
     const activitiesParams = isEmp ? [wsId, userId, wsId, userId, userId] : [wsId];
     const activitiesRaw = await query<LeadActivity>(activitiesSql, activitiesParams);
 
-    const props = await query<Property>("SELECT id, name FROM properties WHERE workspace_id = ?", [
-      wsId,
+    const refPropIds = Array.from(
+      new Set(events.map((e) => e.property_id).filter((x): x is string => Boolean(x))),
+    );
+    const refLeadIds = Array.from(
+      new Set([
+        ...events.map((e) => e.lead_id).filter((x): x is string => Boolean(x)),
+        ...openTasks.map((t) => t.lead_id).filter((x): x is string => Boolean(x)),
+        ...activitiesRaw.map((a) => a.lead_id).filter((x): x is string => Boolean(x)),
+      ]),
+    );
+
+    const [props, leads] = await Promise.all([
+      refPropIds.length > 0
+        ? query<Pick<Property, "id" | "name">>(
+            `SELECT id, name FROM properties WHERE workspace_id = ? AND id IN (${refPropIds.map(() => "?").join(", ")})`,
+            [wsId, ...refPropIds],
+          )
+        : Promise.resolve([]),
+      refLeadIds.length > 0
+        ? query<Pick<Lead, "id" | "name">>(
+            `SELECT id, name FROM leads WHERE workspace_id = ? AND id IN (${refLeadIds.map(() => "?").join(", ")})`,
+            [wsId, ...refLeadIds],
+          )
+        : Promise.resolve([]),
     ]);
-    const leads = await query<Lead>("SELECT id, name FROM leads WHERE workspace_id = ?", [wsId]);
     const propMap = new Map(props.map((p) => [p.id, p.name]));
     const leadMap = new Map(leads.map((l) => [l.id, l.name]));
 
@@ -4311,4 +4362,254 @@ export const clearAllNotificationsFn = createServerFn({ method: "POST" })
       wsId,
     ]);
     return { ok: true };
+  });
+
+/* ----------------------- consolidated detail & calendar -------------------- */
+
+function parsePropertyRow<T extends { custom_fields?: unknown }>(row: T): T {
+  return {
+    ...row,
+    custom_fields:
+      typeof row.custom_fields === "string"
+        ? JSON.parse(row.custom_fields)
+        : (row.custom_fields ?? null),
+  };
+}
+
+export type CustomerDetailData = {
+  customer: Customer;
+  members: Member[];
+  invoices: Invoice[];
+  payments: Payment[];
+  leads: Lead[];
+  properties: Property[];
+  tasks: Task[];
+  activities: LeadActivity[];
+};
+
+export const getCustomerDetailFn = createServerFn({ method: "GET" })
+  .middleware([requireMySqlAuth])
+  .validator((input: { customerId: string }) => input)
+  .handler(async ({ data, context }): Promise<CustomerDetailData | null> => {
+    let customer: Customer | null = null;
+    if (context.role === "super_admin") {
+      customer = await queryOne<Customer>("SELECT * FROM customers WHERE id = ?", [
+        data.customerId,
+      ]);
+    } else {
+      const wsId = getTargetWorkspaceId(undefined, context);
+      const ef = employeeFilter(context);
+      customer = await queryOne<Customer>(
+        `SELECT * FROM customers WHERE id = ? AND workspace_id = ?${ef.sql}`,
+        [data.customerId, wsId, ...ef.params],
+      );
+    }
+    if (!customer) return null;
+
+    const wsId = customer.workspace_id;
+    const efLead = employeeFilter(context, "l.assigned_to", "l.created_by");
+    const efTask = employeeFilter(context);
+    const efProp = employeeFilter(context);
+
+    const [members, leads, canViewFinance] = await Promise.all([
+      query<Member>(
+        "SELECT id, user_code, full_name, email, is_active FROM profiles WHERE workspace_id = ? ORDER BY full_name",
+        [wsId],
+      ),
+      query<Lead>(
+        `SELECT ${LEAD_SELECT_COLS} FROM ${LEAD_FROM_JOINS} WHERE l.workspace_id = ? AND l.customer_id = ?${efLead.sql} ORDER BY l.received_at DESC`,
+        [wsId, customer.id, ...efLead.params],
+      ),
+      checkPermission(context, "finance.view", wsId),
+    ]);
+
+    const leadIds = leads.map((l) => l.id);
+    const leadPlaceholders = leadIds.map(() => "?").join(", ");
+
+    const [invoices, activities, tasks] = await Promise.all([
+      canViewFinance
+        ? query<Invoice>(
+            "SELECT * FROM invoices WHERE workspace_id = ? AND customer_id = ? ORDER BY issue_date DESC, created_at DESC",
+            [wsId, customer.id],
+          )
+        : Promise.resolve([] as Invoice[]),
+      leadIds.length > 0
+        ? query<LeadActivity>(
+            `SELECT * FROM lead_activities WHERE workspace_id = ? AND lead_id IN (${leadPlaceholders}) ORDER BY created_at DESC`,
+            [wsId, ...leadIds],
+          )
+        : Promise.resolve([] as LeadActivity[]),
+      query<Task>(
+        leadIds.length > 0
+          ? `SELECT * FROM tasks WHERE workspace_id = ? AND (customer_id = ? OR lead_id IN (${leadPlaceholders}))${efTask.sql} ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at ASC`
+          : `SELECT * FROM tasks WHERE workspace_id = ? AND customer_id = ?${efTask.sql} ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at ASC`,
+        leadIds.length > 0
+          ? [wsId, customer.id, ...leadIds, ...efTask.params]
+          : [wsId, customer.id, ...efTask.params],
+      ),
+    ]);
+
+    const invoiceIds = invoices.map((i) => i.id);
+    const invoicePlaceholders = invoiceIds.map(() => "?").join(", ");
+    const linkedPropIds = Array.from(
+      new Set([
+        ...leads.map((l) => l.property_id).filter((x): x is string => Boolean(x)),
+        ...invoices.map((i) => i.property_id).filter((x): x is string => Boolean(x)),
+      ]),
+    );
+    const propPlaceholders = linkedPropIds.map(() => "?").join(", ");
+
+    const [payments, rawProperties] = await Promise.all([
+      canViewFinance
+        ? query<Payment>(
+            invoiceIds.length > 0
+              ? `SELECT * FROM payments WHERE workspace_id = ? AND (customer_id = ? OR invoice_id IN (${invoicePlaceholders})) ORDER BY paid_at DESC`
+              : "SELECT * FROM payments WHERE workspace_id = ? AND customer_id = ? ORDER BY paid_at DESC",
+            invoiceIds.length > 0 ? [wsId, customer.id, ...invoiceIds] : [wsId, customer.id],
+          )
+        : Promise.resolve([] as Payment[]),
+      linkedPropIds.length > 0
+        ? query<Property>(
+            `SELECT * FROM properties WHERE workspace_id = ? AND id IN (${propPlaceholders})${efProp.sql}`,
+            [wsId, ...linkedPropIds, ...efProp.params],
+          )
+        : Promise.resolve([] as Property[]),
+    ]);
+
+    return {
+      customer,
+      members,
+      invoices,
+      payments,
+      leads,
+      properties: rawProperties.map(parsePropertyRow),
+      tasks,
+      activities,
+    };
+  });
+
+export type LeadDetailData = {
+  lead: Lead;
+  activities: LeadActivity[];
+  properties: Property[];
+  members: Member[];
+  linkedCustomer: Customer | null;
+};
+
+export const getLeadDetailFn = createServerFn({ method: "GET" })
+  .middleware([requireMySqlAuth])
+  .validator((input: { leadId: string }) => input)
+  .handler(async ({ data, context }): Promise<LeadDetailData | null> => {
+    const lead = await getLeadCore(context, { id: data.leadId });
+    if (!lead) return null;
+
+    const wsId = lead.workspace_id;
+    const efProp = employeeFilter(context);
+
+    const [activities, rawProperties, members, linkedCustomer] = await Promise.all([
+      query<LeadActivity>(
+        "SELECT * FROM lead_activities WHERE lead_id = ? ORDER BY created_at DESC",
+        [lead.id],
+      ),
+      query<Property>(
+        `SELECT * FROM properties WHERE workspace_id = ?${efProp.sql} ORDER BY created_at DESC`,
+        [wsId, ...efProp.params],
+      ),
+      query<Member>(
+        "SELECT id, user_code, full_name, email, is_active FROM profiles WHERE workspace_id = ? ORDER BY full_name",
+        [wsId],
+      ),
+      lead.customer_id
+        ? queryOne<Customer>(
+            "SELECT * FROM customers WHERE id = ? AND workspace_id = ? LIMIT 1",
+            [lead.customer_id, wsId],
+          )
+        : Promise.resolve(null),
+    ]);
+
+    return {
+      lead,
+      activities,
+      properties: rawProperties.map(parsePropertyRow),
+      members,
+      linkedCustomer,
+    };
+  });
+
+export type PropertyDetailData = {
+  property: Property;
+  visits: CalendarEvent[];
+  leads: Lead[];
+  members: Member[];
+  visitLeadNames: Record<string, string>;
+};
+
+export const getPropertyDetailFn = createServerFn({ method: "GET" })
+  .middleware([requireMySqlAuth])
+  .validator((input: { propertyId: string }) => input)
+  .handler(async ({ data, context }): Promise<PropertyDetailData | null> => {
+    let rawProp: Property | null = null;
+    if (context.role === "super_admin") {
+      rawProp = await queryOne<Property>("SELECT * FROM properties WHERE id = ?", [
+        data.propertyId,
+      ]);
+    } else {
+      const wsId = getTargetWorkspaceId(undefined, context);
+      const ef = employeeFilter(context);
+      rawProp = await queryOne<Property>(
+        `SELECT * FROM properties WHERE id = ? AND workspace_id = ?${ef.sql}`,
+        [data.propertyId, wsId, ...ef.params],
+      );
+    }
+    if (!rawProp) return null;
+
+    const property = parsePropertyRow(rawProp);
+    const wsId = property.workspace_id;
+    const efEvent = employeeFilter(context);
+    const efLead = employeeFilter(context, "l.assigned_to", "l.created_by");
+
+    const [visits, leads, members] = await Promise.all([
+      query<CalendarEvent>(
+        `SELECT * FROM calendar_events WHERE workspace_id = ? AND property_id = ?${efEvent.sql} ORDER BY start_at ASC`,
+        [wsId, property.id, ...efEvent.params],
+      ),
+      query<Lead>(
+        `SELECT ${LEAD_SELECT_COLS} FROM ${LEAD_FROM_JOINS} WHERE l.workspace_id = ? AND l.property_id = ?${efLead.sql} ORDER BY l.received_at DESC`,
+        [wsId, property.id, ...efLead.params],
+      ),
+      query<Member>(
+        "SELECT id, user_code, full_name, email, is_active FROM profiles WHERE workspace_id = ? ORDER BY full_name",
+        [wsId],
+      ),
+    ]);
+
+    const visitLeadNames: Record<string, string> = {};
+    for (const l of leads) {
+      visitLeadNames[l.id] = l.name;
+    }
+    const missingLeadIds = Array.from(
+      new Set(
+        visits
+          .map((v) => v.lead_id)
+          .filter((id): id is string => Boolean(id) && !visitLeadNames[id!]),
+      ),
+    );
+    if (missingLeadIds.length > 0) {
+      const ph = missingLeadIds.map(() => "?").join(", ");
+      const rows = await query<{ id: string; name: string }>(
+        `SELECT id, name FROM leads WHERE workspace_id = ? AND id IN (${ph})`,
+        [wsId, ...missingLeadIds],
+      );
+      for (const r of rows) {
+        visitLeadNames[r.id] = r.name;
+      }
+    }
+
+    return {
+      property,
+      visits,
+      leads,
+      members,
+      visitLeadNames,
+    };
   });

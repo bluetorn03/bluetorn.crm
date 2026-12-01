@@ -100,6 +100,7 @@ import {
   createPlanFn,
   updatePlanFn,
   deletePlanFn,
+  getPublicPromoMediaFn,
   listPromoMediaFn,
   createPromoMediaFn,
   updatePromoMediaFn,
@@ -119,6 +120,9 @@ import {
   markAllNotificationsReadFn,
   deleteNotificationFn,
   clearAllNotificationsFn,
+  getCustomerDetailFn,
+  getLeadDetailFn,
+  getPropertyDetailFn,
   type Member,
   type PlatformSettings,
   type DashboardData,
@@ -126,6 +130,9 @@ import {
   type FinanceReportsData,
   type AuditLogItem,
   type AuditLogListResponse,
+  type CustomerDetailData,
+  type LeadDetailData,
+  type PropertyDetailData,
 } from "./crm.functions";
 
 import type { CentralizedCleanupSummary, WorkspaceStorageBreakdown } from "./retention-cleanup";
@@ -197,6 +204,9 @@ export type {
   ImportLeadItem,
   ImportCustomerItem,
   DocumentAttachmentItem,
+  CustomerDetailData,
+  LeadDetailData,
+  PropertyDetailData,
 };
 
 export type Activity = DashboardData["recentActivities"][number];
@@ -262,10 +272,13 @@ export const qk = {
   search: (ws: string, q: string) => ["search", ws, q] as const,
   customers: (ws: string) => ["customers", ws] as const,
   customer: (id: string) => ["customer", id] as const,
+  customerDetail: (id: string) => ["customer", id, "detail"] as const,
   properties: (ws: string) => ["properties", ws] as const,
   property: (id: string) => ["property", id] as const,
+  propertyDetail: (id: string) => ["property", id, "detail"] as const,
   leads: (ws: string) => ["leads", ws] as const,
   lead: (id: string) => ["lead", id] as const,
+  leadDetail: (id: string) => ["lead", id, "detail"] as const,
   leadOptions: (ws: string, type?: string) => ["lead-options", ws, type || "all"] as const,
   leadActivity: (id: string) => ["lead-activity", id] as const,
   tasks: (ws: string) => ["tasks", ws] as const,
@@ -277,6 +290,7 @@ export const qk = {
   members: (ws: string) => ["members", ws] as const,
   plans: () => ["plans"] as const,
   promos: () => ["promos"] as const,
+  publicPromos: () => ["public-promos"] as const,
   platformSettings: () => ["platform-settings"] as const,
   notifications: () => ["notifications"] as const,
   notificationCount: () => ["notification-count"] as const,
@@ -614,6 +628,10 @@ export async function deletePlan(id: string): Promise<void> {
   await deletePlanFn({ data: { id } });
 }
 
+export async function getPublicPromoMedia(): Promise<PromoMedia[]> {
+  return getPublicPromoMediaFn();
+}
+
 export async function listPromoMedia(): Promise<PromoMedia[]> {
   return listPromoMediaFn();
 }
@@ -745,6 +763,7 @@ export async function getChatMessages(conversationId: string): Promise<{
   retentionDays: number;
   memberCount?: number | undefined;
   isOwner?: boolean | undefined;
+  unreadCleared?: boolean | undefined;
 }> {
   return getChatMessagesFn({ data: { conversationId } }) as any;
 }
@@ -943,5 +962,19 @@ export async function deleteDocument(
   documentId: string,
 ): Promise<{ success: boolean }> {
   return deleteDocumentFn({ data: { workspaceId, documentId } });
+}
+
+/* --------------------- consolidated detail & calendar --------------------- */
+
+export async function getCustomerDetail(customerId: string): Promise<CustomerDetailData | null> {
+  return getCustomerDetailFn({ data: { customerId } });
+}
+
+export async function getLeadDetail(leadId: string): Promise<LeadDetailData | null> {
+  return getLeadDetailFn({ data: { leadId } });
+}
+
+export async function getPropertyDetail(propertyId: string): Promise<PropertyDetailData | null> {
+  return getPropertyDetailFn({ data: { propertyId } });
 }
 

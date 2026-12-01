@@ -48,17 +48,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  getLead,
+  getLeadDetail,
   updateLead,
-  listLeadActivity,
   logLeadActivity,
-  listProperties,
-  listMembers,
-  listCustomers,
   leadStatuses,
   qk,
-  type Lead,
-  type LeadActivity,
+  type LeadDetailData,
 } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
 import { formatDateTime, formatMoney } from "@/lib/format";
@@ -103,16 +98,16 @@ function LeadDetailPage() {
   const { leadId } = Route.useParams();
   const { workspace } = useSession();
 
-  const leadQuery = useQuery({
-    queryKey: qk.lead(leadId),
-    queryFn: () => getLead(leadId),
+  const detailQuery = useQuery({
+    queryKey: qk.leadDetail(leadId),
+    queryFn: () => getLeadDetail(leadId),
     enabled: !!leadId,
   });
 
   return (
-    <DataState query={leadQuery} loadingLabel="Loading lead details…">
-      {(lead) => {
-        if (!lead || (lead.workspace_id && lead.workspace_id !== workspace.id)) {
+    <DataState query={detailQuery} loadingLabel="Loading lead details…">
+      {(detail) => {
+        if (!detail || (detail.lead.workspace_id && detail.lead.workspace_id !== workspace.id)) {
           return (
             <EmptyState
               icon={Sparkles}
@@ -126,13 +121,14 @@ function LeadDetailPage() {
             />
           );
         }
-        return <LeadDetailView lead={lead} />;
+        return <LeadDetailView detail={detail} />;
       }}
     </DataState>
   );
 }
 
-function LeadDetailView({ lead }: { lead: Lead }) {
+function LeadDetailView({ detail }: { detail: LeadDetailData }) {
+  const { lead, activities, properties, members, linkedCustomer } = detail;
   const { workspace, user, role, dbRole } = useSession();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -155,32 +151,6 @@ function LeadDetailView({ lead }: { lead: Lead }) {
   // New activity form state
   const [activityNote, setActivityNote] = useState("");
   const [activityType, setActivityType] = useState<string>("Note");
-
-  const activitiesQuery = useQuery({
-    queryKey: qk.leadActivity(lead.id),
-    queryFn: () => listLeadActivity(lead.id),
-    enabled: !!lead.id,
-  });
-
-  const propertiesQuery = useQuery({
-    queryKey: qk.properties(workspace.id),
-    queryFn: () => listProperties(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const membersQuery = useQuery({
-    queryKey: qk.members(workspace.id),
-    queryFn: () => listMembers(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const customersQuery = useQuery({
-    queryKey: qk.customers(workspace.id),
-    queryFn: () => listCustomers(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const linkedCustomer = customersQuery.data?.find((c) => c.id === lead.customer_id);
 
   // Status mutation
   const statusMutation = useMutation({
@@ -244,6 +214,7 @@ function LeadDetailView({ lead }: { lead: Lead }) {
       });
     },
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: qk.lead(lead.id) });
       queryClient.invalidateQueries({ queryKey: qk.leadActivity(lead.id) });
       setActivityNote("");
       toast.success("Activity logged to timeline.");
@@ -253,14 +224,12 @@ function LeadDetailView({ lead }: { lead: Lead }) {
     },
   });
 
-  const assignedMember = membersQuery.data?.find((m) => m.id === lead.assigned_to);
-  const creatorMember = membersQuery.data?.find((m) => m.id === lead.created_by);
-  const interestedProperty = propertiesQuery.data?.find((p) => p.id === lead.property_id);
+  const assignedMember = members.find((m) => m.id === lead.assigned_to);
+  const creatorMember = members.find((m) => m.id === lead.created_by);
+  const interestedProperty = properties.find((p) => p.id === lead.property_id);
 
   // Deterministic property matching
-  const matchResult = propertiesQuery.data
-    ? matchProperties(lead, propertiesQuery.data)
-    : { matches: [], insufficientCriteria: true };
+  const matchResult = matchProperties(lead, properties);
   const matchedProperties = matchResult.matches.slice(0, 6);
 
   // Communication Action Handlers
@@ -731,69 +700,61 @@ function LeadDetailView({ lead }: { lead: Lead }) {
             </form>
 
             {/* Timeline Items */}
-            <DataState query={activitiesQuery} loadingLabel="Loading timeline…">
-              {(activities) => {
-                if (!activities || activities.length === 0) {
-                  return (
-                    <div className="py-6 text-center text-muted-foreground text-sm">
-                      No activity recorded yet. Post a note or schedule a follow-up above.
-                    </div>
-                  );
-                }
-
-                return (
-                  <ol className="relative space-y-4">
-                    {activities.map((act, idx) => (
-                      <li key={act.id} className="relative flex gap-3">
-                        {idx !== activities.length - 1 && (
-                          <span className="bg-border absolute top-8 left-[15px] h-[calc(100%+8px)] w-px" />
+            {activities.length === 0 ? (
+              <div className="py-6 text-center text-muted-foreground text-sm">
+                No activity recorded yet. Post a note or schedule a follow-up above.
+              </div>
+            ) : (
+              <ol className="relative space-y-4">
+                {activities.map((act, idx) => (
+                  <li key={act.id} className="relative flex gap-3">
+                    {idx !== activities.length - 1 && (
+                      <span className="bg-border absolute top-8 left-[15px] h-[calc(100%+8px)] w-px" />
+                    )}
+                    <span className="bg-accent text-accent-foreground grid h-8 w-8 shrink-0 place-items-center rounded-full">
+                      {act.type === "Call" && <Phone className="h-3.5 w-3.5" />}
+                      {act.type === "WhatsApp" && <MessageCircle className="h-3.5 w-3.5" />}
+                      {act.type === "Meeting" && <CalendarPlus className="h-3.5 w-3.5" />}
+                      {act.type === "Site Visit" && <Building2 className="h-3.5 w-3.5" />}
+                      {act.type === "Email" && <Mail className="h-3.5 w-3.5" />}
+                      {act.type === "Status Change" && <Zap className="h-3.5 w-3.5" />}
+                      {act.type === "Follow-up" && <CalendarClock className="h-3.5 w-3.5" />}
+                      {act.type === "Follow-up Completed" && (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                      )}
+                      {act.type !== "Call" &&
+                        act.type !== "WhatsApp" &&
+                        act.type !== "Meeting" &&
+                        act.type !== "Site Visit" &&
+                        act.type !== "Email" &&
+                        act.type !== "Status Change" &&
+                        act.type !== "Follow-up" &&
+                        act.type !== "Follow-up Completed" && (
+                          <MessageSquarePlus className="h-3.5 w-3.5" />
                         )}
-                        <span className="bg-accent text-accent-foreground grid h-8 w-8 shrink-0 place-items-center rounded-full">
-                          {act.type === "Call" && <Phone className="h-3.5 w-3.5" />}
-                          {act.type === "WhatsApp" && <MessageCircle className="h-3.5 w-3.5" />}
-                          {act.type === "Meeting" && <CalendarPlus className="h-3.5 w-3.5" />}
-                          {act.type === "Site Visit" && <Building2 className="h-3.5 w-3.5" />}
-                          {act.type === "Email" && <Mail className="h-3.5 w-3.5" />}
-                          {act.type === "Status Change" && <Zap className="h-3.5 w-3.5" />}
-                          {act.type === "Follow-up" && <CalendarClock className="h-3.5 w-3.5" />}
-                          {act.type === "Follow-up Completed" && (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                          )}
-                          {act.type !== "Call" &&
-                            act.type !== "WhatsApp" &&
-                            act.type !== "Meeting" &&
-                            act.type !== "Site Visit" &&
-                            act.type !== "Email" &&
-                            act.type !== "Status Change" &&
-                            act.type !== "Follow-up" &&
-                            act.type !== "Follow-up Completed" && (
-                              <MessageSquarePlus className="h-3.5 w-3.5" />
-                            )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-medium">
+                          {act.actor_label || "Team member"}{" "}
+                          <span className="text-muted-foreground font-normal text-xs">
+                            ({act.type})
+                          </span>
+                        </p>
+                        <span className="text-muted-foreground text-xs shrink-0">
+                          {formatDateTime(act.created_at)}
                         </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <p className="text-sm font-medium">
-                              {act.actor_label || "Team member"}{" "}
-                              <span className="text-muted-foreground font-normal text-xs">
-                                ({act.type})
-                              </span>
-                            </p>
-                            <span className="text-muted-foreground text-xs shrink-0">
-                              {formatDateTime(act.created_at)}
-                            </span>
-                          </div>
-                          {act.note && (
-                            <p className="text-muted-foreground mt-1 text-xs whitespace-pre-wrap">
-                              {act.note}
-                            </p>
-                          )}
-                        </div>
-                      </li>
-                    ))}
-                  </ol>
-                );
-              }}
-            </DataState>
+                      </div>
+                      {act.note && (
+                        <p className="text-muted-foreground mt-1 text-xs whitespace-pre-wrap">
+                          {act.note}
+                        </p>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
           </SectionCard>
         </div>
 

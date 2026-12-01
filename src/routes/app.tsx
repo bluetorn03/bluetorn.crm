@@ -18,6 +18,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { QuickAddButton, Shell, type NavGroup, type NavItem } from "@/components/app/Shell";
 import { AuthGate } from "@/components/app/AuthGate";
+import { useSession } from "@/hooks/use-session";
 import { qk, getChatUnreadCount } from "@/lib/crm-api";
 import { formatErrorMessage } from "@/lib/error-formatter";
 
@@ -104,10 +105,13 @@ const mobileNav: NavItem[] = [
 ];
 
 function AppLayout() {
+  const { status } = useSession();
   const { data: unreadData } = useQuery({
     queryKey: qk.chatUnreadCount(),
     queryFn: () => getChatUnreadCount(),
-    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 45000),
+    enabled: status === "authenticated",
+    staleTime: 45 * 1000,
+    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 60000),
   });
 
   const unreadCount = Number(unreadData ?? 0);
