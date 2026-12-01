@@ -568,6 +568,11 @@ function AuditLogsPage() {
           </div>
         ) : (
           <>
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
+              <span className="text-muted-foreground">
+                Showing <strong className="text-foreground">{items.length}</strong> event{items.length === 1 ? "" : "s"}
+              </span>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-border bg-muted/40 font-medium text-muted-foreground">

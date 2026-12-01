@@ -112,6 +112,8 @@ export function NotificationBell() {
       navigate({ to: "/app/customers/$customerId", params: { customerId: n.entity_id } });
     } else if (n.entity_type === "task") {
       navigate({ to: "/app/tasks" });
+    } else if (n.entity_type === "calendar_event") {
+      navigate({ to: "/app/calendar" });
     }
   };
 

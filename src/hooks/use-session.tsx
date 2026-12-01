@@ -86,7 +86,7 @@ const matrix: Record<Role, Permission[]> = {
     "manage.properties",
   ],
   // Finance, Workspace, and Team are disabled by default for Manager and Employee
-  Manager: ["view.reports", "view.allRecords", "manage.properties"],
+  Manager: ["view.reports", "manage.properties"],
   Employee: ["manage.properties"],
   "Super Admin": [
     "view_audit_logs",

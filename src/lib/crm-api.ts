@@ -123,7 +123,6 @@ import {
   getCustomerDetailFn,
   getLeadDetailFn,
   getPropertyDetailFn,
-  getCalendarDataFn,
   type Member,
   type PlatformSettings,
   type DashboardData,
@@ -134,7 +133,6 @@ import {
   type CustomerDetailData,
   type LeadDetailData,
   type PropertyDetailData,
-  type CalendarData,
 } from "./crm.functions";
 
 import type { CentralizedCleanupSummary, WorkspaceStorageBreakdown } from "./retention-cleanup";
@@ -209,7 +207,6 @@ export type {
   CustomerDetailData,
   LeadDetailData,
   PropertyDetailData,
-  CalendarData,
 };
 
 export type Activity = DashboardData["recentActivities"][number];
@@ -286,7 +283,6 @@ export const qk = {
   leadActivity: (id: string) => ["lead-activity", id] as const,
   tasks: (ws: string) => ["tasks", ws] as const,
   events: (ws: string) => ["events", ws] as const,
-  calendarData: (ws: string) => ["events", ws, "calendar"] as const,
   invoices: (ws: string) => ["invoices", ws] as const,
   invoice: (id: string) => ["invoice", id] as const,
   publicInvoice: (id: string) => ["public-invoice", id] as const,
@@ -980,9 +976,5 @@ export async function getLeadDetail(leadId: string): Promise<LeadDetailData | nu
 
 export async function getPropertyDetail(propertyId: string): Promise<PropertyDetailData | null> {
   return getPropertyDetailFn({ data: { propertyId } });
-}
-
-export async function getCalendarData(workspaceId: string): Promise<CalendarData> {
-  return getCalendarDataFn({ data: { workspaceId } });
 }
 

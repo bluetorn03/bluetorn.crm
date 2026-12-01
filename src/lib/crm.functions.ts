@@ -1,5 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
-import { requireMySqlAuth, assertPermission, hasPermission } from "./auth-server.ts";
+import {
+  requireMySqlAuth,
+  assertPermission,
+  checkPermission,
+  assertNotViewingAs,
+} from "./auth-server.ts";
 import { query, queryOne, execute, transaction, uuid } from "./db.ts";
 import { getDefaultQuickAddDueDateTime } from "./date-utils.ts";
 import { calculateLeadScore } from "./lead-scoring.ts";
@@ -15,7 +20,7 @@ import {
   validateUpdateInvoiceStatusInput,
 } from "./finance-validators.ts";
 import { recordAuditEvent } from "./audit-logger.ts";
-import { convertIstDateToUtcBounds } from "./format.ts";
+import { convertIstDateToUtcBounds, parseDbUtcTimestamp } from "./format.ts";
 import type {
   Customer,
   Property,
@@ -106,6 +111,17 @@ function employeeFilter(
     sql: ` AND (${assignedCol} = ? OR ${createdCol} = ?)`,
     params: [context.userId, context.userId],
   };
+}
+
+/**
+ * Normalizes ISO or Date-like timestamp strings into canonical UTC MySQL DATETIME ("YYYY-MM-DD HH:MM:SS").
+ * Ensures compatibility with strict-mode MariaDB/MySQL DATETIME columns.
+ */
+function toMysqlDateTimeUtc(input: string | Date | null | undefined): string | null {
+  if (input == null || input === "") return null;
+  const parsed = parseDbUtcTimestamp(input);
+  if (!parsed) return typeof input === "string" ? input : null;
+  return parsed.toISOString().slice(0, 19).replace("T", " ");
 }
 
 /**
@@ -784,7 +800,13 @@ export async function listLeadsCore(
   data: { workspaceId: string },
 ): Promise<Lead[]> {
   const wsId = getTargetWorkspaceId(data.workspaceId, context);
-  const ef = employeeFilter(context, "l.assigned_to", "l.created_by");
+  let ef = employeeFilter(context, "l.assigned_to", "l.created_by");
+  if (isEmployee(context) && ef.sql) {
+    const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+    if (canViewAll) {
+      ef = { sql: "", params: [] };
+    }
+  }
   return query<Lead>(
     `SELECT ${LEAD_SELECT_COLS} FROM ${LEAD_FROM_JOINS} WHERE l.workspace_id = ?${ef.sql} ORDER BY l.received_at DESC`,
     [wsId, ...ef.params],
@@ -902,8 +924,8 @@ export async function createLeadCore(
     budget: Number(data.budget) || 0,
     currency: data.currency ?? "INR",
     score: 0,
-    next_follow_up: data.next_follow_up ?? null,
-    received_at: data.received_at ?? new Date().toISOString().slice(0, 19).replace("T", " "),
+    next_follow_up: toMysqlDateTimeUtc(data.next_follow_up),
+    received_at: toMysqlDateTimeUtc(data.received_at) ?? new Date().toISOString().slice(0, 19).replace("T", " "),
     assigned_to: assignedTo,
     assigned_at: assignedTo ? new Date().toISOString().slice(0, 19).replace("T", " ") : null,
     property_id: data.property_id === "none" ? null : (data.property_id ?? null),
@@ -1140,11 +1162,13 @@ export async function updateLeadCore(
   for (const [key, val] of Object.entries(patchWithScore)) {
     if (key === "id" || key === "created_at" || key === "workspace_id") continue;
     sets.push(`\`${key}\` = ?`);
-    vals.push(
-      key === "custom_fields" && typeof val === "object" && val !== null
-        ? JSON.stringify(val)
-        : val,
-    );
+    if (key === "next_follow_up") {
+      vals.push(toMysqlDateTimeUtc(val as string | Date | null | undefined));
+    } else if (key === "custom_fields" && typeof val === "object" && val !== null) {
+      vals.push(JSON.stringify(val));
+    } else {
+      vals.push(val);
+    }
   }
   if (sets.length === 0) {
     return (await queryOne<Lead>(
@@ -1189,13 +1213,15 @@ export async function updateLeadCore(
   // Audit log
   let action = "lead.updated";
   let summary = `Lead "${updatedLead.name}" updated`;
-  if (
-    data.patch.next_follow_up !== undefined &&
-    data.patch.next_follow_up !== existingLead.next_follow_up
-  ) {
-    if (data.patch.next_follow_up) {
+  const nextFollowUpPatch =
+    data.patch.next_follow_up !== undefined
+      ? toMysqlDateTimeUtc(data.patch.next_follow_up)
+      : undefined;
+  const existingFollowUp = toMysqlDateTimeUtc(existingLead.next_follow_up);
+  if (nextFollowUpPatch !== undefined && nextFollowUpPatch !== existingFollowUp) {
+    if (nextFollowUpPatch) {
       action = "lead.follow_up_scheduled";
-      summary = `Follow-up scheduled for lead "${updatedLead.name}" at ${data.patch.next_follow_up}`;
+      summary = `Follow-up scheduled for lead "${updatedLead.name}" at ${nextFollowUpPatch}`;
     } else {
       action = "lead.follow_up_cleared";
       summary = `Scheduled follow-up cleared for lead "${updatedLead.name}"`;
@@ -1814,7 +1840,13 @@ export const listTasksFn = createServerFn({ method: "GET" })
   .validator((input: { workspaceId: string }) => input)
   .handler(async ({ data, context }): Promise<Task[]> => {
     const wsId = getTargetWorkspaceId(data.workspaceId, context);
-    const ef = employeeFilter(context);
+    let ef = employeeFilter(context);
+    if (isEmployee(context) && ef.sql) {
+      const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+      if (canViewAll) {
+        ef = { sql: "", params: [] };
+      }
+    }
     return query<Task>(
       `SELECT * FROM tasks WHERE workspace_id = ?${ef.sql} ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at ASC`,
       [wsId, ...ef.params],
@@ -1827,7 +1859,7 @@ export const createTaskFn = createServerFn({ method: "POST" })
   .handler(async ({ data, context }): Promise<Task> => {
     const wsId = getTargetWorkspaceId(data.workspace_id, context);
     const id = uuid();
-    const dueAt = data.due_at ?? getDefaultQuickAddDueDateTime();
+    const dueAt = toMysqlDateTimeUtc(data.due_at ?? getDefaultQuickAddDueDateTime());
     const creatorId = context.userId || data.created_by || null;
     let assignedTo = data.assigned_to ?? null;
     // When employee creates task: Created By = Employee, Assigned To = Employee (persisted in MySQL)
@@ -1925,7 +1957,9 @@ export const updateTaskFn = createServerFn({ method: "POST" })
     for (const [key, val] of Object.entries(data.patch)) {
       if (key === "id" || key === "created_at" || key === "workspace_id") continue;
       sets.push(`\`${key}\` = ?`);
-      if (key === "custom_fields" && val) {
+      if (key === "due_at") {
+        vals.push(toMysqlDateTimeUtc(val as string | Date | null | undefined));
+      } else if (key === "custom_fields" && val) {
         vals.push(typeof val === "string" ? val : JSON.stringify(val));
       } else {
         vals.push(val);
@@ -2029,12 +2063,32 @@ export const deleteTaskFn = createServerFn({ method: "POST" })
 
 /* -------------------------------- calendar -------------------------------- */
 
+const CALENDAR_EVENT_UPDATABLE_FIELDS = new Set([
+  "title",
+  "type",
+  "status",
+  "start_at",
+  "end_at",
+  "location",
+  "notes",
+  "lead_id",
+  "customer_id",
+  "property_id",
+  "assigned_to",
+]);
+
 export const listEventsFn = createServerFn({ method: "GET" })
   .middleware([requireMySqlAuth])
   .validator((input: { workspaceId: string }) => input)
   .handler(async ({ data, context }): Promise<CalendarEvent[]> => {
     const wsId = getTargetWorkspaceId(data.workspaceId, context);
-    const ef = employeeFilter(context);
+    let ef = employeeFilter(context);
+    if (isEmployee(context) && ef.sql) {
+      const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+      if (canViewAll) {
+        ef = { sql: "", params: [] };
+      }
+    }
     return query<CalendarEvent>(
       `SELECT * FROM calendar_events WHERE workspace_id = ?${ef.sql} ORDER BY start_at ASC`,
       [wsId, ...ef.params],
@@ -2053,50 +2107,80 @@ export const createEventFn = createServerFn({ method: "POST" })
     ) => input,
   )
   .handler(async ({ data, context }): Promise<CalendarEvent> => {
+    assertNotViewingAs(context, "Creating calendar events");
+    const wsId = getTargetWorkspaceId(data.workspace_id, context);
+    const title = (data.title || "").trim();
+    if (!title) {
+      throw new Error("Event title is required.");
+    }
+    const startAt = toMysqlDateTimeUtc(data.start_at);
+    if (!startAt) {
+      throw new Error("Please provide a valid start date and time.");
+    }
+    const endAt = toMysqlDateTimeUtc(data.end_at);
+
     const id = uuid();
+    const creatorId = context.userId || data.created_by || null;
+    let assignedTo = data.assigned_to ?? null;
+    if (isEmployee(context) && creatorId) {
+      assignedTo = creatorId;
+    }
+
     await execute(
       `INSERT INTO calendar_events (id, workspace_id, title, type, status, start_at, end_at, location, notes, lead_id, customer_id, property_id, assigned_to, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
-        data.workspace_id,
-        data.title,
+        wsId,
+        title,
         data.type ?? "Meeting",
         data.status ?? "Scheduled",
-        data.start_at,
-        data.end_at ?? null,
+        startAt,
+        endAt,
         data.location ?? null,
         data.notes ?? null,
         data.lead_id ?? null,
         data.customer_id ?? null,
         data.property_id ?? null,
-        data.assigned_to ?? null,
-        data.created_by ?? null,
+        assignedTo,
+        creatorId,
       ],
     );
     const newEvent = (await queryOne<CalendarEvent>("SELECT * FROM calendar_events WHERE id = ?", [
       id,
     ]))!;
 
-    // Audit log
     await recordAuditEvent({
       action: "calendar.event_created",
       status: "success",
-      workspaceId: data.workspace_id,
+      workspaceId: wsId,
       actorId: context.userId,
       actorLabel: context.role,
       entityType: "calendar_event",
       entityId: id,
-      summary: `Calendar event "${data.title}" scheduled (${data.type ?? "Meeting"} at ${data.start_at})`,
+      summary: `Calendar event "${title}" scheduled (${data.type ?? "Meeting"} at ${startAt})`,
       after: newEvent,
       metadata: {
-        title: data.title,
+        title,
         type: data.type ?? "Meeting",
-        start_at: data.start_at,
-        end_at: data.end_at,
-        assigned_to: data.assigned_to,
+        start_at: startAt,
+        end_at: endAt,
+        assigned_to: assignedTo,
       },
     });
+
+    if (assignedTo && assignedTo !== context.userId) {
+      await createNotificationInternal({
+        workspaceId: wsId,
+        userId: assignedTo,
+        type: "calendar_event_assigned",
+        title: `${data.type ?? "Event"} "${title}" assigned to you`,
+        message: data.location ? `Location: ${data.location}` : (data.notes ?? null),
+        entityType: "calendar_event",
+        entityId: id,
+        createdBy: context.userId,
+      });
+    }
 
     return newEvent;
   });
@@ -2105,41 +2189,80 @@ export const updateEventFn = createServerFn({ method: "POST" })
   .middleware([requireMySqlAuth])
   .validator((input: { id: string; patch: Partial<CalendarEvent> }) => input)
   .handler(async ({ data, context }): Promise<CalendarEvent> => {
+    assertNotViewingAs(context, "Updating calendar events");
+    const wsId = getTargetWorkspaceId(undefined, context);
+
     const existing = await queryOne<CalendarEvent>("SELECT * FROM calendar_events WHERE id = ?", [
       data.id,
     ]);
+    if (!existing) {
+      throw new Error("Calendar event not found");
+    }
+    if (context.role !== "super_admin" && existing.workspace_id !== wsId) {
+      throw new Error("Unauthorized: Cross-workspace access denied.");
+    }
+    if (isEmployee(context)) {
+      if (existing.assigned_to !== context.userId && existing.created_by !== context.userId) {
+        throw new Error("Unauthorized: You do not have access to update this calendar event.");
+      }
+      if (data.patch.assigned_to !== undefined && data.patch.assigned_to !== existing.assigned_to) {
+        throw new Error("Unauthorized: Only owners or managers can assign or reassign events.");
+      }
+    }
 
     const sets: string[] = [];
     const vals: unknown[] = [];
     for (const [key, val] of Object.entries(data.patch)) {
-      if (key === "id" || key === "created_at" || key === "workspace_id") continue;
-      sets.push(`\`${key}\` = ?`);
-      if (key === "custom_fields" && val) {
-        vals.push(typeof val === "string" ? val : JSON.stringify(val));
+      if (!CALENDAR_EVENT_UPDATABLE_FIELDS.has(key)) continue;
+      if (key === "title") {
+        const trimmed = typeof val === "string" ? val.trim() : "";
+        if (!trimmed) throw new Error("Event title cannot be empty.");
+        sets.push("`title` = ?");
+        vals.push(trimmed);
+      } else if (key === "start_at") {
+        const normalizedStart = toMysqlDateTimeUtc(val as string | Date | null | undefined);
+        if (!normalizedStart) throw new Error("Please provide a valid start date and time.");
+        sets.push("`start_at` = ?");
+        vals.push(normalizedStart);
+      } else if (key === "end_at") {
+        sets.push("`end_at` = ?");
+        vals.push(toMysqlDateTimeUtc(val as string | Date | null | undefined));
       } else {
-        vals.push(val);
+        sets.push(`\`${key}\` = ?`);
+        vals.push(val ?? null);
       }
     }
-    if (sets.length === 0)
-      return (await queryOne<CalendarEvent>("SELECT * FROM calendar_events WHERE id = ?", [
-        data.id,
-      ]))!;
+    if (sets.length === 0) return existing;
+
     vals.push(data.id);
-    await execute(`UPDATE calendar_events SET ${sets.join(", ")} WHERE id = ?`, vals);
+    if (context.role !== "super_admin") {
+      vals.push(wsId);
+      await execute(
+        `UPDATE calendar_events SET ${sets.join(", ")} WHERE id = ? AND workspace_id = ?`,
+        vals,
+      );
+    } else {
+      await execute(`UPDATE calendar_events SET ${sets.join(", ")} WHERE id = ?`, vals);
+    }
+
     const updated = (await queryOne<CalendarEvent>("SELECT * FROM calendar_events WHERE id = ?", [
       data.id,
     ]))!;
 
-    // Audit log
     let action = "calendar.event_updated";
-    if (data.patch.start_at && existing && data.patch.start_at !== existing.start_at) {
+    const patchStartNorm =
+      data.patch.start_at !== undefined ? toMysqlDateTimeUtc(data.patch.start_at) : undefined;
+    const existingStartNorm = toMysqlDateTimeUtc(existing.start_at);
+    if (patchStartNorm && patchStartNorm !== existingStartNorm) {
       action = "calendar.event_rescheduled";
+    } else if (data.patch.status === "Completed" && existing.status !== "Completed") {
+      action = "calendar.event_completed";
     }
 
     await recordAuditEvent({
       action,
       status: "success",
-      workspaceId: existing?.workspace_id ?? context.workspaceId,
+      workspaceId: existing.workspace_id ?? wsId,
       actorId: context.userId,
       actorLabel: context.role,
       entityType: "calendar_event",
@@ -2153,6 +2276,23 @@ export const updateEventFn = createServerFn({ method: "POST" })
       },
     });
 
+    if (
+      data.patch.assigned_to &&
+      data.patch.assigned_to !== existing.assigned_to &&
+      data.patch.assigned_to !== context.userId
+    ) {
+      await createNotificationInternal({
+        workspaceId: existing.workspace_id ?? wsId,
+        userId: data.patch.assigned_to,
+        type: "calendar_event_assigned",
+        title: `${updated.type || "Event"} "${updated.title}" assigned to you`,
+        message: updated.location ? `Location: ${updated.location}` : (updated.notes ?? null),
+        entityType: "calendar_event",
+        entityId: data.id,
+        createdBy: context.userId,
+      });
+    }
+
     return updated;
   });
 
@@ -2160,16 +2300,31 @@ export const deleteEventFn = createServerFn({ method: "POST" })
   .middleware([requireMySqlAuth])
   .validator((input: { id: string }) => input)
   .handler(async ({ data, context }) => {
+    assertNotViewingAs(context, "Deleting calendar events");
+    checkDeleteRole(context);
+    const wsId = getTargetWorkspaceId(undefined, context);
     const existing = await queryOne<CalendarEvent>("SELECT * FROM calendar_events WHERE id = ?", [
       data.id,
     ]);
-    await execute("DELETE FROM calendar_events WHERE id = ?", [data.id]);
+
+    if (existing && context.role !== "super_admin" && existing.workspace_id !== wsId) {
+      throw new Error("Unauthorized: Cross-workspace access denied.");
+    }
+
+    if (context.role !== "super_admin") {
+      await execute("DELETE FROM calendar_events WHERE id = ? AND workspace_id = ?", [
+        data.id,
+        wsId,
+      ]);
+    } else {
+      await execute("DELETE FROM calendar_events WHERE id = ?", [data.id]);
+    }
 
     if (existing) {
       await recordAuditEvent({
         action: "calendar.event_deleted",
         status: "success",
-        workspaceId: existing.workspace_id ?? context.workspaceId,
+        workspaceId: existing.workspace_id ?? wsId,
         actorId: context.userId,
         actorLabel: context.role,
         entityType: "calendar_event",
@@ -4265,7 +4420,7 @@ export const getCustomerDetailFn = createServerFn({ method: "GET" })
         `SELECT ${LEAD_SELECT_COLS} FROM ${LEAD_FROM_JOINS} WHERE l.workspace_id = ? AND l.customer_id = ?${efLead.sql} ORDER BY l.received_at DESC`,
         [wsId, customer.id, ...efLead.params],
       ),
-      hasPermission(context, "finance.view", wsId),
+      checkPermission(context, "finance.view", wsId),
     ]);
 
     const leadIds = leads.map((l) => l.id);
@@ -4457,44 +4612,4 @@ export const getPropertyDetailFn = createServerFn({ method: "GET" })
       members,
       visitLeadNames,
     };
-  });
-
-export type CalendarData = {
-  events: CalendarEvent[];
-  tasks: Array<Pick<Task, "id" | "title" | "status" | "due_at" | "lead_id" | "customer_id">>;
-  leads: Array<Pick<Lead, "id" | "name" | "phone" | "next_follow_up" | "status">>;
-  invoices: Array<Pick<Invoice, "id" | "invoice_number" | "due_date" | "status">>;
-};
-
-export const getCalendarDataFn = createServerFn({ method: "GET" })
-  .middleware([requireMySqlAuth])
-  .validator((input: { workspaceId: string }) => input)
-  .handler(async ({ data, context }): Promise<CalendarData> => {
-    const wsId = getTargetWorkspaceId(data.workspaceId, context);
-    const ef = employeeFilter(context);
-
-    const canViewFinance = await hasPermission(context, "finance.view", wsId);
-
-    const [events, tasks, leads, invoices] = await Promise.all([
-      query<CalendarEvent>(
-        `SELECT * FROM calendar_events WHERE workspace_id = ?${ef.sql} ORDER BY start_at ASC`,
-        [wsId, ...ef.params],
-      ),
-      query<Pick<Task, "id" | "title" | "status" | "due_at" | "lead_id" | "customer_id">>(
-        `SELECT id, title, status, due_at, lead_id, customer_id FROM tasks WHERE workspace_id = ?${ef.sql} AND due_at IS NOT NULL AND status IN ('Open', 'In Progress') ORDER BY due_at ASC`,
-        [wsId, ...ef.params],
-      ),
-      query<Pick<Lead, "id" | "name" | "phone" | "next_follow_up" | "status">>(
-        `SELECT id, name, phone, next_follow_up, status FROM leads WHERE workspace_id = ?${ef.sql} AND next_follow_up IS NOT NULL AND status NOT IN ('Won', 'Lost')`,
-        [wsId, ...ef.params],
-      ),
-      canViewFinance
-        ? query<Pick<Invoice, "id" | "invoice_number" | "due_date" | "status">>(
-            "SELECT id, invoice_number, due_date, status FROM invoices WHERE workspace_id = ? AND due_date IS NOT NULL AND status NOT IN ('Paid', 'Cancelled')",
-            [wsId],
-          )
-        : Promise.resolve([]),
-    ]);
-
-    return { events, tasks, leads, invoices };
   });

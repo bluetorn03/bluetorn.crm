@@ -36,14 +36,30 @@ import {
 import { useSession } from "@/hooks/use-session";
 import { toast } from "sonner";
 
+function defaultIsoDate(): string {
+  const now = new Date();
+  now.setHours(now.getHours() + 1, 0, 0, 0);
+  return now.toISOString();
+}
+
+function resolveDefaultDueAt(defaultDueAt?: string | null): string {
+  if (defaultDueAt) {
+    const parsed = new Date(defaultDueAt);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  return defaultIsoDate();
+}
+
 export function TaskDialog({
   open,
   onOpenChange,
   task,
+  defaultDueAt,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   task?: Task | null;
+  defaultDueAt?: string | null | undefined;
 }) {
   const { workspace, user, role, dbRole } = useSession();
   const queryClient = useQueryClient();
@@ -59,16 +75,10 @@ export function TaskDialog({
   const isEdit = !!task;
   const [dueError, setDueError] = useState<string | null>(null);
 
-  const defaultIsoDate = () => {
-    const now = new Date();
-    now.setHours(now.getHours() + 1, 0, 0, 0);
-    return now.toISOString();
-  };
-
   const [form, setForm] = useState({
     title: task?.title ?? "",
     description: task?.description ?? "",
-    due_at: task?.due_at ? new Date(task.due_at).toISOString() : defaultIsoDate(),
+    due_at: task?.due_at ? new Date(task.due_at).toISOString() : resolveDefaultDueAt(defaultDueAt),
     priority: task?.priority ?? "Medium",
     status: task?.status ?? "Open",
     assigned_to: task?.assigned_to ?? "unassigned",
@@ -95,7 +105,7 @@ export function TaskDialog({
       setForm({
         title: "",
         description: "",
-        due_at: defaultIsoDate(),
+        due_at: resolveDefaultDueAt(defaultDueAt),
         priority: "Medium",
         status: "Open",
         assigned_to: "unassigned",
@@ -104,7 +114,7 @@ export function TaskDialog({
         property_id: "none",
       });
     }
-  }, [task, open]);
+  }, [task, open, defaultDueAt]);
 
   const membersQuery = useQuery({
     queryKey: qk.members(workspace.id),
@@ -160,6 +170,7 @@ export function TaskDialog({
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: qk.tasks(workspace.id) });
       queryClient.invalidateQueries({ queryKey: qk.events(workspace.id) });
+      queryClient.invalidateQueries({ queryKey: ["dashboard", workspace.id] });
       toast.success(isEdit ? "Task updated." : "Task created.");
       onOpenChange(false);
     },
