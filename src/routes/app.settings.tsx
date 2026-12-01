@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -192,51 +192,52 @@ function WorkspaceTab({ canEdit, onSaved }: { canEdit: boolean; onSaved: () => P
   const [auditRetentionDays, setAuditRetentionDays] = useState(180);
   const [loaded, setLoaded] = useState(false);
 
-  useQuery({
+  const settingsQuery = useQuery({
     queryKey: ["workspace-settings", workspace.id],
     enabled: Boolean(workspace.id),
-    queryFn: async () => {
-      const data = await getSettings({ data: { workspaceId: workspace.id } });
-      if (data) {
-        setForm({
-          name: data.name ?? "",
-          legalName: data.legal_name ?? "",
-          contactEmail: data.contact_email ?? "",
-          contactPhone: data.contact_phone ?? "",
-          website: data.website ?? "",
-          logoUrl: data.logo_url ?? "",
-          address: data.address ?? "",
-          gstin: data.gstin ?? "",
-          pan: data.pan ?? "",
-          state: data.state ?? "",
-          stateCode: data.state_code ?? "",
-          bankName: data.bank_name ?? "",
-          bankAccountNo: data.bank_account_no ?? "",
-          bankAccountName: data.bank_account_name ?? "",
-          bankIfsc: data.bank_ifsc ?? "",
-          upiId: data.upi_id ?? "",
-          upiMerchantName: data.upi_merchant_name ?? "",
-          invoicePrefix: data.invoice_prefix ?? "INV",
-          defaultPaymentTermsDays: data.default_payment_terms_days ?? 14,
-          defaultInvoiceNotes: data.default_invoice_notes ?? "",
-          defaultInvoiceTerms: data.default_invoice_terms ?? "",
-        });
-        if (data.chat_retention_days) {
-          setRetentionDays(data.chat_retention_days);
-        }
-        if (data.audit_retention_days) {
-          setAuditRetentionDays(data.audit_retention_days);
-        }
-        setLoaded(true);
-      }
-      return data;
-    },
+    queryFn: () => getSettings({ data: { workspaceId: workspace.id } }),
   });
+
+  useEffect(() => {
+    const data = settingsQuery.data;
+    if (!data) return;
+    setForm({
+      name: data.name ?? "",
+      legalName: data.legal_name ?? "",
+      contactEmail: data.contact_email ?? "",
+      contactPhone: data.contact_phone ?? "",
+      website: data.website ?? "",
+      logoUrl: data.logo_url ?? "",
+      address: data.address ?? "",
+      gstin: data.gstin ?? "",
+      pan: data.pan ?? "",
+      state: data.state ?? "",
+      stateCode: data.state_code ?? "",
+      bankName: data.bank_name ?? "",
+      bankAccountNo: data.bank_account_no ?? "",
+      bankAccountName: data.bank_account_name ?? "",
+      bankIfsc: data.bank_ifsc ?? "",
+      upiId: data.upi_id ?? "",
+      upiMerchantName: data.upi_merchant_name ?? "",
+      invoicePrefix: data.invoice_prefix ?? "INV",
+      defaultPaymentTermsDays: data.default_payment_terms_days ?? 14,
+      defaultInvoiceNotes: data.default_invoice_notes ?? "",
+      defaultInvoiceTerms: data.default_invoice_terms ?? "",
+    });
+    if (data.chat_retention_days) {
+      setRetentionDays(data.chat_retention_days);
+    }
+    if (data.audit_retention_days) {
+      setAuditRetentionDays(data.audit_retention_days);
+    }
+    setLoaded(true);
+  }, [settingsQuery.data]);
 
   const storageQuery = useQuery({
     queryKey: ["workspace-storage-usage", workspace.id],
     queryFn: () => getWorkspaceStorageUsage(),
     enabled: Boolean(workspace.id),
+    staleTime: 10 * 60 * 1000,
   });
 
   const cleanupMutation = useMutation({
@@ -1369,15 +1370,17 @@ function PermissionsDialog({
   const [selected, setSelected] = useState<string[]>([]);
   const [loaded, setLoaded] = useState(false);
 
-  useQuery({
+  const permissionsQuery = useQuery({
     queryKey: ["user-permissions", workspaceId, member.id],
-    queryFn: async () => {
-      const data = await getPermissions({ data: { workspaceId, userId: member.id } });
-      setSelected(data || []);
-      setLoaded(true);
-      return data;
-    },
+    queryFn: () => getPermissions({ data: { workspaceId, userId: member.id } }),
   });
+
+  useEffect(() => {
+    if (permissionsQuery.data !== undefined) {
+      setSelected(permissionsQuery.data || []);
+      setLoaded(true);
+    }
+  }, [permissionsQuery.data]);
 
   const save = useMutation({
     mutationFn: async () => {

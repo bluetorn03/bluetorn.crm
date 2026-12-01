@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Pause, Play, Clock3, Layers, Radio, Volume2, VolumeX } from "lucide-react";
-import { listPromoMedia, qk } from "@/lib/crm-api";
+import { getPublicPromoMedia, qk } from "@/lib/crm-api";
 import { formatDate } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -78,8 +78,9 @@ export function PromoWall({ compact = false }: { compact?: boolean }) {
   const reduced = useRef(false);
 
   const promoQuery = useQuery({
-    queryKey: qk.promos(),
-    queryFn: () => listPromoMedia(),
+    queryKey: qk.publicPromos(),
+    queryFn: () => getPublicPromoMedia(),
+    staleTime: 10 * 60 * 1000,
   });
 
   const dbPromos = (promoQuery.data ?? [])
@@ -119,8 +120,9 @@ export function PromoWall({ compact = false }: { compact?: boolean }) {
   useEffect(() => {
     if (!playing) return;
     const total = current.durationSec * 1000;
-    const step = 100;
+    const step = 250;
     const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       setProgress((p) => {
         const nextP = p + (step / total) * 100;
         if (nextP >= 100) {
@@ -243,7 +245,7 @@ export function PromoWall({ compact = false }: { compact?: boolean }) {
                 className="group h-1.5 flex-1 overflow-hidden rounded-full bg-white/25"
               >
                 <span
-                  className="bg-primary block h-full rounded-full transition-[width] duration-100 ease-linear"
+                  className="bg-primary block h-full rounded-full transition-[width] duration-300 ease-linear"
                   style={{ width: i === index ? `${progress}%` : i < index ? "100%" : "0%" }}
                 />
               </button>

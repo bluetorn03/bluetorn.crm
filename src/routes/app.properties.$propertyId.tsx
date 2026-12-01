@@ -6,7 +6,7 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { EmptyState } from "@/components/common/EmptyState";
 import { Button } from "@/components/ui/button";
-import { getProperty, listEvents, listLeads, listMembers, qk } from "@/lib/crm-api";
+import { getPropertyDetail, qk } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
 import { formatDateTime, formatMoney, initials, type CurrencyCode } from "@/lib/format";
 import propertyImgDefault from "@/assets/property-1.jpg";
@@ -48,33 +48,16 @@ function PropertyDetailPage() {
   const [assignOpen, setAssignOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
-  const propertyQuery = useQuery({
-    queryKey: qk.property(propertyId),
-    queryFn: () => getProperty(propertyId),
+  const detailQuery = useQuery({
+    queryKey: qk.propertyDetail(propertyId),
+    queryFn: () => getPropertyDetail(propertyId),
     enabled: !!propertyId,
   });
 
-  const eventsQuery = useQuery({
-    queryKey: qk.events(workspace.id),
-    queryFn: () => listEvents(workspace.id),
-    enabled: !!workspace.id,
-  });
+  const detail = detailQuery.data;
+  const p = detail?.property;
 
-  const leadsQuery = useQuery({
-    queryKey: qk.leads(workspace.id),
-    queryFn: () => listLeads(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const membersQuery = useQuery({
-    queryKey: qk.members(workspace.id),
-    queryFn: () => listMembers(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const p = propertyQuery.data;
-
-  if (propertyQuery.isLoading) {
+  if (detailQuery.isLoading) {
     return (
       <div className="p-8 text-center text-sm text-muted-foreground">Loading property details…</div>
     );
@@ -95,14 +78,12 @@ function PropertyDetailPage() {
     );
   }
 
-  const allEvents = eventsQuery.data ?? [];
-  const allLeads = leadsQuery.data ?? [];
+  const visits = detail?.visits ?? [];
+  const interested = detail?.leads ?? [];
+  const membersList = detail?.members ?? [];
 
-  const visits = allEvents.filter((v) => v.property_id === p.id);
-  const interested = allLeads.filter((l) => l.property_id === p.id);
-
-  const leadMap = new Map(allLeads.map((l) => [l.id, l.name]));
-  const assignedMember = membersQuery.data?.find((m) => m.id === p.assigned_to);
+  const leadMap = new Map(Object.entries(detail?.visitLeadNames ?? {}));
+  const assignedMember = membersList.find((m) => m.id === p.assigned_to);
 
   return (
     <div className="space-y-5">
@@ -247,8 +228,7 @@ function PropertyDetailPage() {
                   <p className="text-muted-foreground mt-0.5 text-xs">
                     {formatDateTime(v.start_at)} ·{" "}
                     {v.assigned_to
-                      ? membersQuery.data?.find((m) => m.id === v.assigned_to)?.full_name ||
-                        "Assigned"
+                      ? membersList.find((m) => m.id === v.assigned_to)?.full_name || "Assigned"
                       : "Unassigned"}
                   </p>
                   {v.notes && (

@@ -13,6 +13,7 @@ import type { Profile, UserRole } from "./db-types";
 /* -------------------------------- constants -------------------------------- */
 
 export const SESSION_COOKIE = "bt_session";
+export const SESSION_HINT_COOKIE = "bt_has_session";
 export const SESSION_MAX_AGE = 60 * 60 * 24 * 7; // 7 days
 export const VIEW_AS_COOKIE = "bt_view_as";
 export const VIEW_AS_MAX_AGE = 60 * 60 * 4; // 4 hours
@@ -25,6 +26,15 @@ async function getServerCookie() {
 
 async function getDb() {
   return await import("./db");
+}
+
+async function getGuard() {
+  return await import("./server-guard");
+}
+
+export async function invalidateUserAuthCache(userId?: string): Promise<void> {
+  const { invalidateCachedAuth } = await getGuard();
+  invalidateCachedAuth(userId);
 }
 
 /* ----------------------------- session tokens ----------------------------- */
@@ -251,11 +261,39 @@ export async function parseViewAsToken(
 
 /* ------------------------------ cookie helpers ----------------------------- */
 
+export async function setSessionHintCookie(): Promise<void> {
+  const { setCookie } = await getServerCookie();
+  setCookie(SESSION_HINT_COOKIE, "1", {
+    httpOnly: false,
+    secure: typeof process !== "undefined" && process.env?.["NODE_ENV"] === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: SESSION_MAX_AGE,
+  });
+}
+
+export async function readSessionHintCookie(): Promise<string | null> {
+  try {
+    const { getCookie } = await getServerCookie();
+    return getCookie(SESSION_HINT_COOKIE) || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function setSessionCookie(token: string): Promise<void> {
   const { setCookie } = await getServerCookie();
+  const isProd = typeof process !== "undefined" && process.env?.["NODE_ENV"] === "production";
   setCookie(SESSION_COOKIE, token, {
     httpOnly: true,
-    secure: typeof process !== "undefined" && process.env?.["NODE_ENV"] === "production",
+    secure: isProd,
+    sameSite: "lax",
+    path: "/",
+    maxAge: SESSION_MAX_AGE,
+  });
+  setCookie(SESSION_HINT_COOKIE, "1", {
+    httpOnly: false,
+    secure: isProd,
     sameSite: "lax",
     path: "/",
     maxAge: SESSION_MAX_AGE,
@@ -265,6 +303,7 @@ export async function setSessionCookie(token: string): Promise<void> {
 export async function clearSessionCookie(): Promise<void> {
   const { deleteCookie } = await getServerCookie();
   deleteCookie(SESSION_COOKIE, { path: "/" });
+  deleteCookie(SESSION_HINT_COOKIE, { path: "/" });
 }
 
 export async function readSessionCookie(): Promise<string | null> {
@@ -313,6 +352,38 @@ export function assertNotViewingAs(
 
 /* -------------------------------- middleware -------------------------------- */
 
+async function resolveAuthRecord(userId: string) {
+  const { getCachedAuth, setCachedAuth } = await getGuard();
+  const cached = getCachedAuth(userId);
+  if (cached) return cached;
+
+  const { queryOne } = await getDb();
+  const row = await queryOne<{
+    id: string;
+    workspace_id: string | null;
+    is_active: number | boolean;
+    role: string | null;
+  }>(
+    `SELECT p.id, p.workspace_id, p.is_active, COALESCE(r.role, 'employee') AS role
+     FROM profiles p
+     LEFT JOIN user_roles r ON p.id = r.user_id
+     WHERE p.id = ?
+     ORDER BY CASE WHEN r.role = 'super_admin' THEN 0 ELSE 1 END
+     LIMIT 1`,
+    [userId],
+  );
+  if (!row) return null;
+
+  const record = {
+    userId: row.id,
+    workspaceId: row.workspace_id,
+    isActive: Boolean(row.is_active),
+    role: (row.role ?? "employee") as "super_admin" | "owner" | "manager" | "employee",
+  };
+  setCachedAuth(record);
+  return record;
+}
+
 /**
  * Middleware that authenticates a request using the MySQL session cookie.
  * Injects `userId`, `workspaceId`, `role`, `isViewingAs`, `realUserId`, `realRole` into `context`.
@@ -329,52 +400,38 @@ export const requireMySqlAuth = createMiddleware().server(async ({ next }) => {
     throw new Error("Unauthorized: Invalid or expired session token.");
   }
 
-  const { queryOne } = await getDb();
-  const profile = await queryOne<Profile>(
-    "SELECT id, workspace_id, is_active FROM profiles WHERE id = ? LIMIT 1",
-    [userId],
-  );
-
-  if (!profile || !profile.is_active) {
+  const profile = await resolveAuthRecord(userId);
+  if (!profile || !profile.isActive) {
     await clearSessionCookie();
+    await invalidateUserAuthCache(userId);
     throw new Error("Unauthorized: Account is inactive or does not exist.");
   }
 
-  const role = await queryOne<UserRole>("SELECT role FROM user_roles WHERE user_id = ? LIMIT 1", [
-    userId,
-  ]);
-
-  const realRole = role?.role ?? "employee";
+  const realRole = profile.role;
 
   // Check if secure view-as context is active
   const viewAsToken = await readViewAsCookie();
-  let effectiveUserId = profile.id;
-  let effectiveRole = realRole;
+  let effectiveUserId = profile.userId;
+  let effectiveRole: string = realRole;
   let isViewingAs = false;
 
   if (viewAsToken) {
     const parsed = await parseViewAsToken(viewAsToken);
     if (
       parsed &&
-      parsed.ownerUserId === profile.id &&
+      parsed.ownerUserId === profile.userId &&
       (realRole === "owner" || realRole === "super_admin")
     ) {
-      const empProfile = await queryOne<Profile>(
-        "SELECT id, workspace_id, is_active FROM profiles WHERE id = ? LIMIT 1",
-        [parsed.employeeId],
-      );
+      const empProfile = await resolveAuthRecord(parsed.employeeId);
       if (
         empProfile &&
-        (realRole === "super_admin" || empProfile.workspace_id === profile.workspace_id)
+        empProfile.isActive &&
+        (realRole === "super_admin" || empProfile.workspaceId === profile.workspaceId)
       ) {
-        const empRole = await queryOne<UserRole>(
-          "SELECT role FROM user_roles WHERE user_id = ? LIMIT 1",
-          [parsed.employeeId],
-        );
         // Only allow viewing as an employee or manager, never owner/admin
-        if (empRole?.role !== "owner" && empRole?.role !== "super_admin") {
-          effectiveUserId = empProfile.id;
-          effectiveRole = empRole?.role ?? "employee";
+        if (empProfile.role !== "owner" && empProfile.role !== "super_admin") {
+          effectiveUserId = empProfile.userId;
+          effectiveRole = empProfile.role;
           isViewingAs = true;
         } else {
           await clearViewAsCookie();
@@ -390,10 +447,10 @@ export const requireMySqlAuth = createMiddleware().server(async ({ next }) => {
   return next({
     context: {
       userId: effectiveUserId,
-      workspaceId: profile.workspace_id,
+      workspaceId: profile.workspaceId,
       role: effectiveRole,
       isViewingAs,
-      realUserId: profile.id,
+      realUserId: profile.userId,
       realRole,
     },
   });
@@ -490,5 +547,19 @@ export async function assertPermission(
 
   if (!row) {
     throw new Error(`FORBIDDEN: You do not have '${permission}' permission.`);
+  }
+}
+
+/** Non-throwing boolean check reusing assertPermission. */
+export async function hasPermission(
+  context: { userId: string; workspaceId: string | null; role: string },
+  permission: string,
+  targetWorkspaceId?: string,
+): Promise<boolean> {
+  try {
+    await assertPermission(context, permission, targetWorkspaceId);
+    return true;
+  } catch {
+    return false;
   }
 }

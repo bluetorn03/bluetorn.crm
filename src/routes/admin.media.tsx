@@ -64,6 +64,7 @@ function AdminMedia() {
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: qk.promos() });
+      queryClient.invalidateQueries({ queryKey: qk.publicPromos() });
       setDialogOpen(false);
       setForm({ title: "", body: "", imageUrl: "", target: "All workspaces" });
       toast.success("Promotional banner added.");
@@ -78,6 +79,7 @@ function AdminMedia() {
       updatePromoMedia(id, { is_active: !isActive }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: qk.promos() });
+      queryClient.invalidateQueries({ queryKey: qk.publicPromos() });
       toast.success("Media item status updated.");
     },
     onError: (err: Error) => {
@@ -89,6 +91,7 @@ function AdminMedia() {
     mutationFn: (id: string) => deletePromoMedia(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: qk.promos() });
+      queryClient.invalidateQueries({ queryKey: qk.publicPromos() });
       toast.success("Media item deleted.");
     },
     onError: (err: Error) => {

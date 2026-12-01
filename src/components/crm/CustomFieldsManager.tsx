@@ -102,7 +102,6 @@ export function CustomFieldsManager({ workspaceId }: CustomFieldsManagerProps) {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["custom-fields", workspaceId] });
-      await queryClient.refetchQueries({ queryKey: ["custom-fields", workspaceId] });
       toast.success(
         editingField ? "Field configuration updated successfully" : "Custom field created successfully",
       );
@@ -120,7 +119,6 @@ export function CustomFieldsManager({ workspaceId }: CustomFieldsManagerProps) {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["custom-fields", workspaceId] });
-      await queryClient.refetchQueries({ queryKey: ["custom-fields", workspaceId] });
       toast.success("Field configuration updated");
     },
     onError: (err: Error) => {
@@ -152,7 +150,6 @@ export function CustomFieldsManager({ workspaceId }: CustomFieldsManagerProps) {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["custom-fields", workspaceId] });
-      await queryClient.refetchQueries({ queryKey: ["custom-fields", workspaceId] });
       toast.success("Field visibility toggled successfully");
     },
     onError: (err: Error) => {

@@ -19,6 +19,13 @@ async function getPool(): Promise<Pool> {
   const mysqlModule = await import("mysql2/promise");
   const createPool = mysqlModule.createPool || (mysqlModule as any).default?.createPool;
 
+  const envPoolLimit = Number(process.env["DB_POOL_LIMIT"]);
+  const defaultPoolLimit = process.env["NODE_ENV"] === "production" ? 5 : 10;
+  const connectionLimit =
+    Number.isInteger(envPoolLimit) && envPoolLimit >= 1 && envPoolLimit <= 50
+      ? envPoolLimit
+      : defaultPoolLimit;
+
   const config = {
     host: process.env["DB_HOST"] || "localhost",
     port: Number(process.env["DB_PORT"]) || 3306,
@@ -26,7 +33,7 @@ async function getPool(): Promise<Pool> {
     user: process.env["DB_USER"] || "root",
     password: process.env["DB_PASSWORD"] ?? "",
     waitForConnections: true,
-    connectionLimit: 10,
+    connectionLimit,
     queueLimit: 0,
     charset: "utf8mb4",
     timezone: "+00:00",
@@ -75,6 +82,35 @@ export async function transaction<T>(fn: (conn: PoolConnection) => Promise<T>): 
     await conn.rollback();
     throw err;
   } finally {
+    conn.release();
+  }
+}
+
+/**
+ * Acquires a non-blocking MySQL advisory lock on a single pooled connection
+ * so background jobs only run once across multi-worker Node processes.
+ */
+export async function withAdvisoryLock<T>(
+  lockName: string,
+  fn: () => Promise<T>,
+): Promise<{ acquired: true; result: T } | { acquired: false }> {
+  const pool = await getPool();
+  const conn = await pool.getConnection();
+  let acquired = false;
+  try {
+    const [rows] = await conn.execute<RowDataPacket[]>("SELECT GET_LOCK(?, 0) AS acquired", [
+      lockName,
+    ]);
+    acquired = Number(rows[0]?.["acquired"] ?? 0) === 1;
+    if (!acquired) {
+      return { acquired: false };
+    }
+    const result = await fn();
+    return { acquired: true, result };
+  } finally {
+    if (acquired) {
+      await conn.execute("SELECT RELEASE_LOCK(?)", [lockName]).catch(() => {});
+    }
     conn.release();
   }
 }

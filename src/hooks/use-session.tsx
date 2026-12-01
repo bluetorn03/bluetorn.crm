@@ -251,6 +251,17 @@ type SessionValue = {
 
 const SessionContext = createContext<SessionValue | null>(null);
 
+function hasSessionHintCookie(): boolean {
+  if (typeof document === "undefined") return true;
+  return document.cookie.split(";").some((c) => c.trim().startsWith("bt_has_session=1"));
+}
+
+function isProtectedPath(): boolean {
+  if (typeof window === "undefined") return false;
+  const p = window.location.pathname;
+  return p.startsWith("/app") || p.startsWith("/admin");
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<SessionValue["status"]>("loading");
@@ -262,8 +273,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [isViewingAs, setIsViewingAs] = useState(false);
   const [viewAs, setViewAs] = useState<SessionValue["viewAs"]>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     try {
+      // Skip unnecessary server roundtrip on public routes when browser has no session hint cookie
+      if (!force && typeof document !== "undefined" && !hasSessionHintCookie() && !isProtectedPath()) {
+        setStatus("unauthenticated");
+        setUser(emptyUser);
+        setDbRole(null);
+        setPermissions([]);
+        setWorkspaces([]);
+        setWorkspaceIdState(null);
+        setIsViewingAs(false);
+        setViewAs(null);
+        return;
+      }
+
       const session = await getSessionAction();
 
       if (!session.authenticated) {
@@ -305,6 +329,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     void load();
   }, [load]);
 
+  const refresh = useCallback(() => load(true), [load]);
+
   const signOut = useCallback(async () => {
     await queryClient.cancelQueries();
     queryClient.clear();
@@ -323,7 +349,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     await exitViewAsEmployeeFn();
     await queryClient.cancelQueries();
     queryClient.clear();
-    await load();
+    await load(true);
   }, [load, queryClient]);
 
   const value = useMemo<SessionValue>(() => {
@@ -379,7 +405,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // Fallback to base role matrix (non-finance permissions)
         return matrix[role]?.includes(perm) ?? false;
       },
-      refresh: load,
+      refresh,
       signOut,
       isViewingAs,
       viewAs,
@@ -395,7 +421,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     isViewingAs,
     viewAs,
     exitViewAs,
-    load,
+    refresh,
     signOut,
   ]);
 

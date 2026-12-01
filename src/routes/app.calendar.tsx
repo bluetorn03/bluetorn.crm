@@ -3,7 +3,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { PageHeader } from "@/components/common/PageHeader";
 import { SectionCard } from "@/components/common/SectionCard";
-import { listEvents, listInvoices, listLeads, listTasks, qk } from "@/lib/crm-api";
+import { getCalendarData, qk } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
 import { formatDate, formatTime } from "@/lib/format";
 import { getOverdueDays } from "@/lib/date-utils";
@@ -46,34 +46,16 @@ function CalendarPage() {
   const { workspace } = useSession();
   const [view, setView] = useState<"Day" | "Week" | "Month">("Week");
 
-  const eventsQuery = useQuery({
-    queryKey: qk.events(workspace.id),
-    queryFn: () => listEvents(workspace.id),
+  const calendarQuery = useQuery({
+    queryKey: qk.calendarData(workspace.id),
+    queryFn: () => getCalendarData(workspace.id),
     enabled: !!workspace.id,
   });
 
-  const tasksQuery = useQuery({
-    queryKey: qk.tasks(workspace.id),
-    queryFn: () => listTasks(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const leadsQuery = useQuery({
-    queryKey: qk.leads(workspace.id),
-    queryFn: () => listLeads(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const invoicesQuery = useQuery({
-    queryKey: qk.invoices(workspace.id),
-    queryFn: () => listInvoices(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const calEvents = eventsQuery.data ?? [];
-  const taskList = tasksQuery.data ?? [];
-  const leadList = leadsQuery.data ?? [];
-  const invoiceList = invoicesQuery.data ?? [];
+  const calEvents = calendarQuery.data?.events ?? [];
+  const taskList = calendarQuery.data?.tasks ?? [];
+  const leadList = calendarQuery.data?.leads ?? [];
+  const invoiceList = calendarQuery.data?.invoices ?? [];
 
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());

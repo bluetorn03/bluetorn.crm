@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -251,14 +251,16 @@ function AuditLogsPage() {
   const [copiedJson, setCopiedJson] = useState(false);
 
   // Debounce search input
+  useEffect(() => {
+    const timeout = setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 300);
+    return () => clearTimeout(timeout);
+  }, [search]);
+
   const handleSearchChange = (val: string) => {
     setSearch(val);
     setPage(1);
-    // Simple 300ms debounce
-    const timeout = setTimeout(() => {
-      setDebouncedSearch(val);
-    }, 300);
-    return () => clearTimeout(timeout);
   };
 
   const resetFilters = () => {
