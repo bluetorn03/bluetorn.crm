@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -19,6 +19,10 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { EmptyState } from "@/components/common/EmptyState";
 import { DataState } from "@/components/common/DataState";
+import {
+  DisplayRecordsHeader,
+  PaginationFooter,
+} from "@/components/common/DisplayRecordsBar";
 import { PermissionGate } from "@/components/app/PermissionGate";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -48,6 +52,7 @@ import {
   qk,
 } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
+import { useDisplayPagination } from "@/hooks/use-display-pagination";
 import { formatMoney, formatDate, relativeTime, parseDbUtcTimestamp } from "@/lib/format";
 import { toast } from "sonner";
 import { MoneyInput } from "@/components/common/MoneyInput";
@@ -181,29 +186,41 @@ function PaymentsContent() {
   const canRecordPayment = can("finance.payments.record");
   const canReversePayment = can("finance.payments.reverse");
 
-  const filterPayment = (p: Payment) => {
-    if (statusFilter !== "All" && p.status !== statusFilter) return false;
-    if (methodFilter !== "All" && p.method !== methodFilter) return false;
+  const filteredPayments = useMemo(() => {
+    const list = paymentsQuery.data ?? [];
+    return list.filter((p) => {
+      if (statusFilter !== "All" && p.status !== statusFilter) return false;
+      if (methodFilter !== "All" && p.method !== methodFilter) return false;
 
-    if (q) {
-      const qLower = q.toLowerCase();
-      const matchesRef = (p.reference || "").toLowerCase().includes(qLower);
-      const matchesCust = (p.customer_name || "").toLowerCase().includes(qLower);
-      const matchesInv = (p.invoice_number || "").toLowerCase().includes(qLower);
-      const matchesUser = (p.creator_name || "").toLowerCase().includes(qLower);
-      if (!matchesRef && !matchesCust && !matchesInv && !matchesUser) return false;
-    }
+      if (q) {
+        const qLower = q.toLowerCase();
+        const matchesRef = (p.reference || "").toLowerCase().includes(qLower);
+        const matchesCust = (p.customer_name || "").toLowerCase().includes(qLower);
+        const matchesInv = (p.invoice_number || "").toLowerCase().includes(qLower);
+        const matchesUser = (p.creator_name || "").toLowerCase().includes(qLower);
+        if (!matchesRef && !matchesCust && !matchesInv && !matchesUser) return false;
+      }
 
-    if (dateFrom || dateTo) {
-      const ts = parseDbUtcTimestamp(p.paid_at || p.created_at);
-      if (!ts) return false;
-      const dateStr = ts.toISOString().slice(0, 10);
-      if (dateFrom && dateStr < dateFrom) return false;
-      if (dateTo && dateStr > dateTo) return false;
-    }
+      if (dateFrom || dateTo) {
+        const ts = parseDbUtcTimestamp(p.paid_at || p.created_at);
+        if (!ts) return false;
+        const dateStr = ts.toISOString().slice(0, 10);
+        if (dateFrom && dateStr < dateFrom) return false;
+        if (dateTo && dateStr > dateTo) return false;
+      }
 
-    return true;
-  };
+      return true;
+    });
+  }, [paymentsQuery.data, statusFilter, methodFilter, q, dateFrom, dateTo]);
+
+  const pagination = useDisplayPagination(filteredPayments, 10);
+  const totalReceivedAmount = useMemo(
+    () =>
+      filteredPayments
+        .filter((p) => p.status === "Received")
+        .reduce((sum, p) => sum + Number(p.amount || 0), 0),
+    [filteredPayments],
+  );
 
   return (
     <div className="space-y-6">
@@ -599,12 +616,7 @@ function PaymentsContent() {
       {/* Payments Table */}
       <DataState query={paymentsQuery} loadingLabel="Loading payments…">
         {(payments) => {
-          const rows = payments.filter(filterPayment);
-          const totalReceivedAmount = rows
-            .filter((p) => p.status === "Received")
-            .reduce((sum, p) => sum + Number(p.amount || 0), 0);
-
-          if (rows.length === 0) {
+          if (filteredPayments.length === 0) {
             return (
               <EmptyState
                 icon={Wallet}
@@ -625,17 +637,24 @@ function PaymentsContent() {
 
           return (
             <SectionCard bodyClassName="p-0">
-              <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
-                <span className="text-muted-foreground">
-                  Showing <strong className="text-foreground">{rows.length}</strong> payment{rows.length === 1 ? "" : "s"}
-                </span>
-                <span className="font-medium text-foreground">
-                  Total Collected (Received):{" "}
-                  <strong className="text-emerald-600 dark:text-emerald-400 font-mono">
-                    {formatMoney(totalReceivedAmount, currency)}
-                  </strong>
-                </span>
-              </div>
+              <DisplayRecordsHeader
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                pageSize={pagination.pageSize}
+                pageSizeOptions={pagination.pageSizeOptions}
+                onPageSizeChange={pagination.handlePageSizeChange}
+                entitySingular="payment"
+                entityPlural="payments"
+                rightExtra={
+                  <span className="font-medium text-foreground">
+                    Total Collected (Received):{" "}
+                    <strong className="text-emerald-600 dark:text-emerald-400 font-mono">
+                      {formatMoney(totalReceivedAmount, currency)}
+                    </strong>
+                  </span>
+                }
+              />
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
@@ -651,7 +670,7 @@ function PaymentsContent() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
-                    {rows.map((p) => (
+                    {pagination.paginatedItems.map((p) => (
                       <tr
                         key={p.id}
                         className="hover:bg-muted/40 cursor-pointer transition-colors"
@@ -689,6 +708,14 @@ function PaymentsContent() {
                   </tbody>
                 </table>
               </div>
+              <PaginationFooter
+                page={pagination.page}
+                totalPages={pagination.totalPages}
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                onPageChange={pagination.setPage}
+              />
             </SectionCard>
           );
         }}

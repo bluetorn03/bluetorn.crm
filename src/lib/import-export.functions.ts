@@ -5,8 +5,8 @@
  * role-aware reassignment, and bulk CSV ingestion.
  */
 import { createServerFn } from "@tanstack/react-start";
-import { requireMySqlAuth, assertPermission } from "./auth-server";
-import { query, execute, transaction, uuid } from "./db";
+import { requireMySqlAuth, assertPermission, assertNotViewingAs } from "./auth-server";
+import { query, queryOne, execute, transaction, uuid } from "./db";
 import { normalizePhoneForTel } from "./communication";
 
 export interface DuplicateCheckItem {
@@ -292,8 +292,21 @@ export const reassignContactFn = createServerFn({ method: "POST" })
         : context.workspaceId;
     if (!wsId) throw new Error("Workspace is required.");
 
+    assertNotViewingAs(context, "Reassigning contact");
+
     // Reassignment requires manager or owner permission
     await assertPermission(context, "manage.team", wsId);
+
+    const targetMember = await queryOne<{ id: string; is_active: number | boolean }>(
+      "SELECT id, is_active FROM profiles WHERE id = ? AND workspace_id = ? LIMIT 1",
+      [data.targetUserId, wsId],
+    );
+    if (!targetMember) {
+      throw new Error("Validation error: Target team member does not belong to this workspace.");
+    }
+    if (!targetMember.is_active) {
+      throw new Error("Validation error: Cannot reassign to an inactive team member.");
+    }
 
     const table = data.entityType === "lead" ? "leads" : "customers";
     await execute(

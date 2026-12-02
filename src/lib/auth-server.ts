@@ -330,25 +330,25 @@ export const requireMySqlAuth = createMiddleware().server(async ({ next }) => {
   }
 
   const { queryOne } = await getDb();
-  const profile = await queryOne<Profile>(
-    "SELECT id, workspace_id, is_active FROM profiles WHERE id = ? LIMIT 1",
+  const profileWithRole = await queryOne<Profile & { user_role?: UserRole["role"] | null }>(
+    `SELECT p.id, p.workspace_id, p.is_active, ur.role AS user_role
+     FROM profiles p
+     LEFT JOIN user_roles ur ON ur.user_id = p.id
+     WHERE p.id = ?
+     LIMIT 1`,
     [userId],
   );
 
-  if (!profile || !profile.is_active) {
+  if (!profileWithRole || !profileWithRole.is_active) {
     await clearSessionCookie();
     throw new Error("Unauthorized: Account is inactive or does not exist.");
   }
 
-  const role = await queryOne<UserRole>("SELECT role FROM user_roles WHERE user_id = ? LIMIT 1", [
-    userId,
-  ]);
-
-  const realRole = role?.role ?? "employee";
+  const realRole = profileWithRole.user_role ?? "employee";
 
   // Check if secure view-as context is active
   const viewAsToken = await readViewAsCookie();
-  let effectiveUserId = profile.id;
+  let effectiveUserId = profileWithRole.id;
   let effectiveRole = realRole;
   let isViewingAs = false;
 
@@ -356,25 +356,26 @@ export const requireMySqlAuth = createMiddleware().server(async ({ next }) => {
     const parsed = await parseViewAsToken(viewAsToken);
     if (
       parsed &&
-      parsed.ownerUserId === profile.id &&
+      parsed.ownerUserId === profileWithRole.id &&
       (realRole === "owner" || realRole === "super_admin")
     ) {
-      const empProfile = await queryOne<Profile>(
-        "SELECT id, workspace_id, is_active FROM profiles WHERE id = ? LIMIT 1",
+      const empProfile = await queryOne<Profile & { user_role?: UserRole["role"] | null }>(
+        `SELECT p.id, p.workspace_id, p.is_active, ur.role AS user_role
+         FROM profiles p
+         LEFT JOIN user_roles ur ON ur.user_id = p.id
+         WHERE p.id = ?
+         LIMIT 1`,
         [parsed.employeeId],
       );
       if (
         empProfile &&
-        (realRole === "super_admin" || empProfile.workspace_id === profile.workspace_id)
+        empProfile.is_active &&
+        (realRole === "super_admin" || empProfile.workspace_id === profileWithRole.workspace_id)
       ) {
-        const empRole = await queryOne<UserRole>(
-          "SELECT role FROM user_roles WHERE user_id = ? LIMIT 1",
-          [parsed.employeeId],
-        );
         // Only allow viewing as an employee or manager, never owner/admin
-        if (empRole?.role !== "owner" && empRole?.role !== "super_admin") {
+        if (empProfile.user_role !== "owner" && empProfile.user_role !== "super_admin") {
           effectiveUserId = empProfile.id;
-          effectiveRole = empRole?.role ?? "employee";
+          effectiveRole = empProfile.user_role ?? "employee";
           isViewingAs = true;
         } else {
           await clearViewAsCookie();
@@ -390,10 +391,10 @@ export const requireMySqlAuth = createMiddleware().server(async ({ next }) => {
   return next({
     context: {
       userId: effectiveUserId,
-      workspaceId: profile.workspace_id,
+      workspaceId: profileWithRole.workspace_id,
       role: effectiveRole,
       isViewingAs,
-      realUserId: profile.id,
+      realUserId: profileWithRole.id,
       realRole,
     },
   });

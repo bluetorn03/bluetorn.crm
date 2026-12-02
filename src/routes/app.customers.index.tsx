@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Edit, MoreVertical, Plus, Search, Trash2, Users, UserCheck, Upload, Download, X } from "lucide-react";
@@ -7,7 +7,12 @@ import { EmptyState } from "@/components/common/EmptyState";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { SectionCard } from "@/components/common/SectionCard";
 import { DataState } from "@/components/common/DataState";
+import {
+  DisplayRecordsHeader,
+  PaginationFooter,
+} from "@/components/common/DisplayRecordsBar";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -18,11 +23,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { listCustomers, listMembers, customerTypes, qk, type Customer } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
+import { useBulkSelection } from "@/hooks/use-bulk-selection";
+import { useDisplayPagination } from "@/hooks/use-display-pagination";
 import { relativeTime, parseDbUtcTimestamp } from "@/lib/format";
 import { AddCustomerDialog } from "@/components/crm/AddCustomerDialog";
 import { EditCustomerDialog } from "@/components/crm/EditCustomerDialog";
 import { DeleteCustomerDialog } from "@/components/crm/DeleteCustomerDialog";
 import { AssignCustomerDialog } from "@/components/crm/AssignCustomerDialog";
+import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
 import {
   BulkImportExportDialog,
   exportContactsToCsv,
@@ -47,26 +56,32 @@ export const Route = createFileRoute("/app/customers/")({
 const views = ["All", "Active", "Prospect", "Archived"] as const;
 
 function CustomersPage() {
-  const { workspace, role, dbRole } = useSession();
+  const { workspace, role, dbRole, can, isViewingAs } = useSession();
+  const canFilterAssignee = can("view.allRecords");
 
   const canAssign =
-    role === "Owner" ||
-    role === "Manager" ||
-    role === "Super Admin" ||
-    dbRole === "owner" ||
-    dbRole === "manager" ||
-    dbRole === "super_admin";
+    !isViewingAs &&
+    (role === "Owner" ||
+      role === "Manager" ||
+      role === "Super Admin" ||
+      dbRole === "owner" ||
+      dbRole === "manager" ||
+      dbRole === "super_admin");
 
   const [view, setView] = useState<(typeof views)[number]>("All");
   const [customerType, setCustomerType] = useState<string>("All");
+  const [assignedFilter, setAssignedFilter] = useState("all");
   const [q, setQ] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [assigningCustomer, setAssigningCustomer] = useState<Customer | null>(null);
+  const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
+
+  const selection = useBulkSelection();
 
   const customersQuery = useQuery({
     queryKey: qk.customers(workspace.id),
@@ -78,28 +93,56 @@ function CustomersPage() {
     queryKey: qk.members(workspace.id),
     queryFn: () => listMembers(workspace.id),
     enabled: !!workspace.id,
+    staleTime: 5 * 60 * 1000,
   });
-  const memberMap = new Map((membersQuery.data ?? []).map((m) => [m.id, m.full_name]));
+  const members = membersQuery.data ?? [];
+  const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m.full_name])), [members]);
 
-  const filterCustomer = (c: Customer) => {
-    if (view !== "All" && c.status !== view) return false;
-    if (customerType !== "All" && c.type !== customerType) return false;
-    if (q) {
-      const qLower = q.toLowerCase();
-      const matchesName = c.name.toLowerCase().includes(qLower);
-      const matchesPhone = (c.phone ?? "").includes(q);
-      const matchesEmail = (c.email ?? "").toLowerCase().includes(qLower);
-      if (!matchesName && !matchesPhone && !matchesEmail) return false;
-    }
-    if (dateFrom || dateTo) {
-      const ts = parseDbUtcTimestamp(c.created_at);
-      if (!ts) return false;
-      const dateStr = ts.toISOString().slice(0, 10);
-      if (dateFrom && dateStr < dateFrom) return false;
-      if (dateTo && dateStr > dateTo) return false;
-    }
-    return true;
-  };
+  const filteredCustomers = useMemo(() => {
+    const list = customersQuery.data ?? [];
+    return list.filter((c) => {
+      if (view !== "All" && c.status !== view) return false;
+      if (customerType !== "All" && c.type !== customerType) return false;
+      if (canFilterAssignee && assignedFilter !== "all") {
+        if (assignedFilter === "unassigned" && c.assigned_to) return false;
+        if (assignedFilter !== "unassigned" && c.assigned_to !== assignedFilter) return false;
+      }
+      if (q) {
+        const qLower = q.toLowerCase();
+        const matchesName = c.name.toLowerCase().includes(qLower);
+        const matchesPhone = (c.phone ?? "").includes(q);
+        const matchesEmail = (c.email ?? "").toLowerCase().includes(qLower);
+        if (!matchesName && !matchesPhone && !matchesEmail) return false;
+      }
+      if (dateFrom || dateTo) {
+        const ts = parseDbUtcTimestamp(c.created_at);
+        if (!ts) return false;
+        const dateStr = ts.toISOString().slice(0, 10);
+        if (dateFrom && dateStr < dateFrom) return false;
+        if (dateTo && dateStr > dateTo) return false;
+      }
+      return true;
+    });
+  }, [
+    customersQuery.data,
+    view,
+    customerType,
+    canFilterAssignee,
+    assignedFilter,
+    q,
+    dateFrom,
+    dateTo,
+  ]);
+
+  const pagination = useDisplayPagination(filteredCustomers, 10);
+  const visibleCustomerIds = useMemo(
+    () => pagination.paginatedItems.map((c) => c.id),
+    [pagination.paginatedItems],
+  );
+  const allFilteredCustomerIds = useMemo(
+    () => filteredCustomers.map((c) => c.id),
+    [filteredCustomers],
+  );
 
   const handleExportCsv = () => {
     const list = customersQuery.data || [];
@@ -108,8 +151,7 @@ function CustomersPage() {
       return;
     }
 
-    const filtered = list.filter(filterCustomer);
-    if (filtered.length === 0) {
+    if (filteredCustomers.length === 0) {
       toast.error("No customers match the current filters.");
       return;
     }
@@ -127,7 +169,7 @@ function CustomersPage() {
       "Created At",
     ];
 
-    const rows = filtered.map((c) => [
+    const rows = filteredCustomers.map((c) => [
       c.id,
       c.name,
       c.phone || "",
@@ -145,7 +187,7 @@ function CustomersPage() {
       headers,
       rows,
     });
-    toast.success(`Exported ${filtered.length} customers to CSV.`);
+    toast.success(`Exported ${filteredCustomers.length} customers to CSV.`);
   };
 
   return (
@@ -244,6 +286,23 @@ function CustomersPage() {
           ))}
         </select>
 
+        {/* Assignee Filter */}
+        {canFilterAssignee && (
+          <select
+            value={assignedFilter}
+            onChange={(e) => setAssignedFilter(e.target.value)}
+            className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+          >
+            <option value="all">All Owners</option>
+            <option value="unassigned">Unassigned</option>
+            {members.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.full_name}
+              </option>
+            ))}
+          </select>
+        )}
+
         {/* Date range filter: From */}
         <div className="flex items-center gap-1">
           <label className="text-muted-foreground text-xs whitespace-nowrap">From</label>
@@ -271,12 +330,18 @@ function CustomersPage() {
         </div>
 
         {/* Reset / Clear active filter chip */}
-        {(dateFrom || dateTo || customerType !== "All" || view !== "All" || q) && (
+        {(dateFrom ||
+          dateTo ||
+          customerType !== "All" ||
+          view !== "All" ||
+          (canFilterAssignee && assignedFilter !== "all") ||
+          q) && (
           <button
             onClick={() => {
               setDateFrom("");
               setDateTo("");
               setCustomerType("All");
+              setAssignedFilter("all");
               setView("All");
               setQ("");
             }}
@@ -288,11 +353,46 @@ function CustomersPage() {
         )}
       </div>
 
-      <DataState query={customersQuery} loadingLabel="Loading customers…">
-        {(customers) => {
-          const rows = customers.filter(filterCustomer);
+      {canAssign && (
+        <BulkSelectionBar
+          selectedCount={selection.selectedCount}
+          visibleIds={visibleCustomerIds}
+          allFilteredIds={allFilteredCustomerIds}
+          selectedVisibleCount={selection.countSelectedIn(allFilteredCustomerIds)}
+          entitySingular="customer"
+          entityPlural="customers"
+          onSelectAllFiltered={() => selection.selectAll(allFilteredCustomerIds)}
+          onClearSelection={() => selection.deselectAll()}
+          onKeepVisibleOnly={() =>
+            selection.replaceSelection(
+              selection.selectedIds.filter((id) => allFilteredCustomerIds.includes(id)),
+            )
+          }
+          actions={
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => setBulkAssignOpen(true)}
+            >
+              <Users className="mr-1.5 h-3.5 w-3.5" />
+              Assign / Reassign
+            </Button>
+          }
+        />
+      )}
 
-          if (rows.length === 0) {
+      <BulkAssignDialog
+        open={bulkAssignOpen}
+        onOpenChange={setBulkAssignOpen}
+        entityType="customer"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
+
+      <DataState query={customersQuery} loadingLabel="Loading customers…">
+        {() => {
+          if (filteredCustomers.length === 0) {
             return (
               <EmptyState
                 icon={Users}
@@ -303,81 +403,135 @@ function CustomersPage() {
             );
           }
 
+          const allVisibleSelected = selection.isAllSelected(visibleCustomerIds);
+          const someVisibleSelected = selection.isIndeterminate(visibleCustomerIds);
+
           return (
             <SectionCard bodyClassName="p-0">
-              <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
-                <span className="text-muted-foreground">
-                  Showing <strong className="text-foreground">{rows.length}</strong> customer{rows.length === 1 ? "" : "s"}
-                </span>
-              </div>
+              <DisplayRecordsHeader
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                pageSize={pagination.pageSize}
+                pageSizeOptions={pagination.pageSizeOptions}
+                onPageSizeChange={pagination.handlePageSizeChange}
+                entitySingular="customer"
+                entityPlural="customers"
+                leftExtra={
+                  canAssign ? (
+                    <label className="flex items-center gap-2 cursor-pointer select-none">
+                      <Checkbox
+                        checked={
+                          allVisibleSelected
+                            ? true
+                            : someVisibleSelected
+                              ? "indeterminate"
+                              : false
+                        }
+                        onCheckedChange={() => selection.toggleAll(visibleCustomerIds)}
+                        aria-label="Select all visible customers"
+                      />
+                      <span className="text-xs font-medium text-foreground">
+                        {allVisibleSelected ? "Deselect page" : "Select page"}
+                      </span>
+                    </label>
+                  ) : null
+                }
+              />
               <ul className="divide-border divide-y">
-                {rows.map((c) => (
-                  <li key={c.id} className="hover:bg-accent/40 transition-colors">
-                    <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
-                      <Link
-                        to="/app/customers/$customerId"
-                        params={{ customerId: c.id }}
-                        className="min-w-0 flex-1 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto]"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium hover:text-primary transition-colors">
-                            {c.name}
+                {pagination.paginatedItems.map((c) => {
+                  const checked = selection.isSelected(c.id);
+                  return (
+                    <li
+                      key={c.id}
+                      className={
+                        "hover:bg-accent/40 transition-colors " +
+                        (checked ? "bg-primary/5" : "")
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
+                        {canAssign && (
+                          <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                            <Checkbox
+                              checked={checked}
+                              onCheckedChange={() => selection.toggleItem(c.id)}
+                              aria-label={`Select customer ${c.name}`}
+                            />
+                          </div>
+                        )}
+                        <Link
+                          to="/app/customers/$customerId"
+                          params={{ customerId: c.id }}
+                          className="min-w-0 flex-1 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto]"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium hover:text-primary transition-colors">
+                              {c.name}
+                            </p>
+                            <p className="text-muted-foreground truncate text-xs">
+                              {c.phone ?? "—"} · {c.type} · {c.city ?? "—"}
+                            </p>
+                          </div>
+                          <p className="text-muted-foreground hidden truncate text-xs sm:block">
+                            {c.assigned_to
+                              ? memberMap.get(c.assigned_to) || "Assigned"
+                              : "Unassigned"}
                           </p>
-                          <p className="text-muted-foreground truncate text-xs">
-                            {c.phone ?? "—"} · {c.type} · {c.city ?? "—"}
+                          <p className="text-muted-foreground hidden truncate text-xs sm:block">
+                            {relativeTime(c.updated_at)}
                           </p>
-                        </div>
-                        <p className="text-muted-foreground hidden truncate text-xs sm:block">
-                          {c.assigned_to
-                            ? memberMap.get(c.assigned_to) || "Assigned"
-                            : "Unassigned"}
-                        </p>
-                        <p className="text-muted-foreground hidden truncate text-xs sm:block">
-                          {relativeTime(c.updated_at)}
-                        </p>
-                        <StatusBadge label={c.status} />
-                      </Link>
+                          <StatusBadge label={c.status} />
+                        </Link>
 
-                      <div className="shrink-0 ml-2">
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-8 w-8 text-muted-foreground"
-                            >
-                              <MoreVertical className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem asChild>
-                              <Link to="/app/customers/$customerId" params={{ customerId: c.id }}>
-                                View Customer
-                              </Link>
-                            </DropdownMenuItem>
-                            {canAssign && (
-                              <DropdownMenuItem onClick={() => setAssigningCustomer(c)}>
-                                <UserCheck className="mr-2 h-4 w-4" />{" "}
-                                {c.assigned_to ? "Reassign Customer" : "Assign Customer"}
+                        <div className="shrink-0 ml-2">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-muted-foreground"
+                              >
+                                <MoreVertical className="h-4 w-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem asChild>
+                                <Link to="/app/customers/$customerId" params={{ customerId: c.id }}>
+                                  View Customer
+                                </Link>
                               </DropdownMenuItem>
-                            )}
-                            <DropdownMenuItem onClick={() => setEditingCustomer(c)}>
-                              <Edit className="mr-2 h-4 w-4" /> Edit Details
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
-                              className="text-destructive focus:bg-destructive/10 focus:text-destructive"
-                              onClick={() => setDeletingCustomer(c)}
-                            >
-                              <Trash2 className="mr-2 h-4 w-4" /> Delete Customer
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
+                              {canAssign && (
+                                <DropdownMenuItem onClick={() => setAssigningCustomer(c)}>
+                                  <UserCheck className="mr-2 h-4 w-4" />{" "}
+                                  {c.assigned_to ? "Reassign Customer" : "Assign Customer"}
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuItem onClick={() => setEditingCustomer(c)}>
+                                <Edit className="mr-2 h-4 w-4" /> Edit Details
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                className="text-destructive focus:bg-destructive/10 focus:text-destructive"
+                                onClick={() => setDeletingCustomer(c)}
+                              >
+                                <Trash2 className="mr-2 h-4 w-4" /> Delete Customer
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
+              <PaginationFooter
+                page={pagination.page}
+                totalPages={pagination.totalPages}
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                onPageChange={pagination.setPage}
+              />
             </SectionCard>
           );
         }}

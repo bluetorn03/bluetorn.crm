@@ -50,6 +50,7 @@ import {
 
 import {
   listMembersFn,
+  bulkAssignRecordsFn,
   listCustomersFn,
   getCustomerFn,
   createCustomerFn,
@@ -120,6 +121,8 @@ import {
   deleteNotificationFn,
   clearAllNotificationsFn,
   type Member,
+  type BulkAssignEntityType,
+  type BulkAssignResult,
   type PlatformSettings,
   type DashboardData,
   type SearchResult,
@@ -179,6 +182,8 @@ export type {
   Plan,
   PromoMedia,
   Member,
+  BulkAssignEntityType,
+  BulkAssignResult,
   InvoiceLineInput,
   PlatformSettings,
   DashboardData,
@@ -298,6 +303,15 @@ export const qk = {
 
 export async function listMembers(workspaceId: string): Promise<Member[]> {
   return listMembersFn({ data: { workspaceId } });
+}
+
+export async function bulkAssignRecords(input: {
+  workspaceId?: string;
+  entityType: BulkAssignEntityType;
+  ids: string[];
+  assignedTo: string | null;
+}): Promise<BulkAssignResult> {
+  return bulkAssignRecordsFn({ data: input });
 }
 
 /* -------------------------------- customers ------------------------------- */

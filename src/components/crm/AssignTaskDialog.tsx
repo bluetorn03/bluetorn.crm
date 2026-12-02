@@ -45,7 +45,12 @@ export function AssignTaskDialog({
     queryKey: qk.members(workspace.id),
     queryFn: () => listMembers(workspace.id),
     enabled: !!workspace.id && open,
+    staleTime: 5 * 60 * 1000,
   });
+
+  const selectableMembers = (membersQuery.data ?? []).filter(
+    (m) => Boolean(m.is_active) || m.id === task?.assigned_to,
+  );
 
   const mutation = useMutation({
     mutationFn: async () => {
@@ -124,9 +129,10 @@ export function AssignTaskDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="unassigned">Unassigned (No assignee)</SelectItem>
-                  {membersQuery.data?.map((m) => (
-                    <SelectItem key={m.id} value={m.id}>
+                  {selectableMembers.map((m) => (
+                    <SelectItem key={m.id} value={m.id} disabled={!m.is_active}>
                       {m.full_name} {m.email ? `(${m.email})` : ""}
+                      {!m.is_active ? " · Inactive" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
