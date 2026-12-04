@@ -28,7 +28,9 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { LoadingState, ErrorState } from "@/components/common/DataState";
 import { EmptyState } from "@/components/common/EmptyState";
+import { DisplayRecordsHeader } from "@/components/common/DisplayRecordsBar";
 import { PermissionGate } from "@/components/app/PermissionGate";
+import { buildPageSizeOptions } from "@/hooks/use-display-pagination";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -92,19 +94,31 @@ function humanizeAction(action: string): string {
     "lead.deleted": "Lead Deleted",
     "lead.converted": "Lead Converted",
     "lead.assigned": "Lead Assigned",
+    "lead.unassigned": "Lead Unassigned",
+    "lead.bulk_assigned": "Leads Bulk Assigned",
+    "lead.bulk_unassigned": "Leads Bulk Unassigned",
     "lead.follow_up_scheduled": "Follow-Up Scheduled",
     "lead.follow_up_cleared": "Follow-Up Cleared",
     "customer.created": "Customer Created",
     "customer.updated": "Customer Updated",
     "customer.deleted": "Customer Deleted",
+    "customer.bulk_assigned": "Customers Bulk Assigned",
+    "customer.bulk_unassigned": "Customers Bulk Unassigned",
     "property.created": "Property Created",
     "property.updated": "Property Updated",
     "property.deleted": "Property Deleted",
+    "property.bulk_assigned": "Properties Bulk Assigned",
+    "property.bulk_unassigned": "Properties Bulk Unassigned",
     "task.created": "Task Created",
     "task.updated": "Task Updated",
+    "task.assigned": "Task Assigned",
+    "task.bulk_assigned": "Tasks Bulk Assigned",
+    "task.bulk_unassigned": "Tasks Bulk Unassigned",
     "task.completed": "Task Completed",
     "task.reopened": "Task Reopened",
     "task.deleted": "Task Deleted",
+    "invoice.bulk_assigned": "Invoices Bulk Assigned",
+    "invoice.bulk_unassigned": "Invoices Bulk Unassigned",
     "calendar.event_created": "Calendar Event Created",
     "calendar.event_updated": "Calendar Event Updated",
     "calendar.event_rescheduled": "Calendar Event Rescheduled",
@@ -244,7 +258,8 @@ function AuditLogsPage() {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [page, setPage] = useState(1);
-  const pageSize = 25;
+  const [pageSize, setPageSize] = useState(10);
+  const [showingAll, setShowingAll] = useState(false);
 
   // Selected event for detail inspection modal
   const [inspectEvent, setInspectEvent] = useState<AuditLogItem | null>(null);
@@ -313,7 +328,9 @@ function AuditLogsPage() {
   const data = auditQuery.data;
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
+  const effectivePageSize = showingAll && total > 100 ? total : pageSize;
   const totalPages = data?.totalPages ?? 1;
+  const pageSizeOptions = buildPageSizeOptions(total);
   const retentionDays = settingsQuery.data?.audit_retention_days ?? 180;
 
   const parseMetadata = (raw: any): Record<string, any> | null => {
@@ -568,11 +585,25 @@ function AuditLogsPage() {
           </div>
         ) : (
           <>
-            <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
-              <span className="text-muted-foreground">
-                Showing <strong className="text-foreground">{items.length}</strong> event{items.length === 1 ? "" : "s"}
-              </span>
-            </div>
+            <DisplayRecordsHeader
+              totalCount={total}
+              startItem={total === 0 ? 0 : (page - 1) * pageSize + 1}
+              endItem={Math.min(page * pageSize, total)}
+              pageSize={effectivePageSize}
+              pageSizeOptions={pageSizeOptions}
+              onPageSizeChange={(nextSize) => {
+                if (total > 100 && nextSize === total) {
+                  setShowingAll(true);
+                  setPageSize(nextSize);
+                } else {
+                  setShowingAll(false);
+                  setPageSize(nextSize);
+                }
+                setPage(1);
+              }}
+              entitySingular="event"
+              entityPlural="events"
+            />
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-border bg-muted/40 font-medium text-muted-foreground">

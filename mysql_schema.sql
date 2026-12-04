@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS `customers` (
   PRIMARY KEY (`id`),
   KEY `idx_customers_ws` (`workspace_id`),
   KEY `idx_customers_assigned` (`assigned_to`),
+  KEY `idx_customers_ws_created` (`workspace_id`, `created_at`),
+  KEY `idx_customers_ws_assigned` (`workspace_id`, `assigned_to`),
   CONSTRAINT `fk_customers_ws` FOREIGN KEY (`workspace_id`) REFERENCES `workspaces` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_customers_assigned` FOREIGN KEY (`assigned_to`) REFERENCES `profiles` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -157,6 +159,8 @@ CREATE TABLE IF NOT EXISTS `properties` (
   PRIMARY KEY (`id`),
   KEY `idx_properties_ws` (`workspace_id`),
   KEY `idx_properties_assigned` (`assigned_to`),
+  KEY `idx_properties_ws_created` (`workspace_id`, `created_at`),
+  KEY `idx_properties_ws_assigned` (`workspace_id`, `assigned_to`),
   CONSTRAINT `fk_properties_ws` FOREIGN KEY (`workspace_id`) REFERENCES `workspaces` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_properties_assigned` FOREIGN KEY (`assigned_to`) REFERENCES `profiles` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -222,6 +226,8 @@ CREATE TABLE IF NOT EXISTS `leads` (
   PRIMARY KEY (`id`),
   KEY `idx_leads_ws` (`workspace_id`),
   KEY `idx_leads_assigned` (`assigned_to`),
+  KEY `idx_leads_ws_received` (`workspace_id`, `received_at`),
+  KEY `idx_leads_ws_assigned` (`workspace_id`, `assigned_to`),
   KEY `idx_leads_source_opt` (`source_option_id`),
   KEY `idx_leads_location_opt` (`location_option_id`),
   KEY `idx_leads_purpose_opt` (`purpose_option_id`),
@@ -254,6 +260,7 @@ CREATE TABLE IF NOT EXISTS `lead_activities` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   KEY `idx_lead_act_lead` (`lead_id`),
+  KEY `idx_lead_act_ws_created` (`workspace_id`, `created_at`),
   CONSTRAINT `fk_activities_lead` FOREIGN KEY (`lead_id`) REFERENCES `leads` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -279,6 +286,8 @@ CREATE TABLE IF NOT EXISTS `tasks` (
   PRIMARY KEY (`id`),
   KEY `idx_tasks_ws` (`workspace_id`),
   KEY `idx_tasks_assigned` (`assigned_to`),
+  KEY `idx_tasks_ws_due` (`workspace_id`, `due_at`),
+  KEY `idx_tasks_ws_assigned` (`workspace_id`, `assigned_to`),
   CONSTRAINT `fk_tasks_ws` FOREIGN KEY (`workspace_id`) REFERENCES `workspaces` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_tasks_assigned` FOREIGN KEY (`assigned_to`) REFERENCES `profiles` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -305,6 +314,7 @@ CREATE TABLE IF NOT EXISTS `calendar_events` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   KEY `idx_events_ws` (`workspace_id`),
+  KEY `idx_events_ws_start` (`workspace_id`, `start_at`),
   CONSTRAINT `fk_events_ws` FOREIGN KEY (`workspace_id`) REFERENCES `workspaces` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -348,6 +358,7 @@ CREATE TABLE IF NOT EXISTS `invoices` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_invoices_ws_number` (`workspace_id`, `invoice_number`),
   KEY `idx_invoices_ws_status` (`workspace_id`, `status`),
+  KEY `idx_invoices_ws_issue` (`workspace_id`, `issue_date`, `created_at`),
   KEY `idx_invoices_customer` (`customer_id`),
   KEY `idx_invoices_assigned` (`assigned_to`),
   CONSTRAINT `fk_invoices_ws` FOREIGN KEY (`workspace_id`) REFERENCES `workspaces` (`id`) ON DELETE CASCADE,
@@ -407,6 +418,7 @@ CREATE TABLE IF NOT EXISTS `payments` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   KEY `idx_payments_ws` (`workspace_id`),
+  KEY `idx_payments_ws_paid` (`workspace_id`, `paid_at`),
   KEY `idx_payments_invoice` (`invoice_id`),
   KEY `idx_payments_assigned` (`assigned_to`),
   CONSTRAINT `fk_payments_ws` FOREIGN KEY (`workspace_id`) REFERENCES `workspaces` (`id`) ON DELETE CASCADE,

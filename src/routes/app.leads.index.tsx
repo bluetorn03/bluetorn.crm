@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -11,6 +11,7 @@ import {
   Sparkles,
   Trash2,
   UserCheck,
+  Users,
   Zap,
   Upload,
   Download,
@@ -22,7 +23,12 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { EmptyState } from "@/components/common/EmptyState";
 import { DataState } from "@/components/common/DataState";
+import {
+  DisplayRecordsHeader,
+  PaginationFooter,
+} from "@/components/common/DisplayRecordsBar";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -39,12 +45,16 @@ import {
   type Lead,
 } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
+import { useBulkSelection } from "@/hooks/use-bulk-selection";
+import { useDisplayPagination } from "@/hooks/use-display-pagination";
 import { formatDateTime, formatMoney } from "@/lib/format";
 import { AddLeadDialog } from "@/components/crm/AddLeadDialog";
 import { EditLeadDialog } from "@/components/crm/EditLeadDialog";
 import { ScheduleFollowUpDialog } from "@/components/crm/ScheduleFollowUpDialog";
 import { DeleteLeadDialog } from "@/components/crm/DeleteLeadDialog";
 import { AssignLeadDialog } from "@/components/crm/AssignLeadDialog";
+import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
 import {
   BulkImportExportDialog,
   exportContactsToCsv,
@@ -67,16 +77,17 @@ export const Route = createFileRoute("/app/leads/")({
 });
 
 function LeadsPage() {
-  const { workspace, user, role, dbRole, can } = useSession();
+  const { workspace, role, dbRole, can, isViewingAs } = useSession();
   const canFilterAssignee = can("view.allRecords");
 
   const canAssign =
-    role === "Owner" ||
-    role === "Manager" ||
-    role === "Super Admin" ||
-    dbRole === "owner" ||
-    dbRole === "manager" ||
-    dbRole === "super_admin";
+    !isViewingAs &&
+    (role === "Owner" ||
+      role === "Manager" ||
+      role === "Super Admin" ||
+      dbRole === "owner" ||
+      dbRole === "manager" ||
+      dbRole === "super_admin");
 
   const [status, setStatus] = useState<string>("All");
   const [q, setQ] = useState("");
@@ -91,9 +102,12 @@ function LeadsPage() {
 
   // Active dialog states
   const [assigningLead, setAssigningLead] = useState<Lead | null>(null);
+  const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
   const [editingLead, setEditingLead] = useState<Lead | null>(null);
   const [followUpLead, setFollowUpLead] = useState<Lead | null>(null);
   const [deletingLead, setDeletingLead] = useState<Lead | null>(null);
+
+  const selection = useBulkSelection();
 
   const leadsQuery = useQuery({
     queryKey: qk.leads(workspace.id),
@@ -101,15 +115,30 @@ function LeadsPage() {
     enabled: !!workspace.id,
   });
 
-  const handleExportCsv = () => {
-    const list = leadsQuery.data || [];
-    if (list.length === 0) {
-      toast.error("No leads available to export.");
-      return;
-    }
+  const membersQuery = useQuery({
+    queryKey: qk.members(workspace.id),
+    queryFn: () => listMembers(workspace.id),
+    enabled: !!workspace.id,
+    staleTime: 5 * 60 * 1000,
+  });
+  const members = membersQuery.data ?? [];
+  const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m.full_name])), [members]);
 
-    // Apply the same filter logic as the list so export matches what is shown
-    const filteredForExport = list.filter((l) => {
+  const getLeadSourceStableKey = (lead: Lead): string => {
+    if (lead.source_stable_key) return lead.source_stable_key;
+    const s = (lead.source || "").toLowerCase();
+    if (s.includes("meta") || s.includes("facebook")) return "meta_ads";
+    if (s.includes("google")) return "google_ads";
+    if (s.includes("website")) return "website_forms";
+    if (s.includes("landing")) return "landing_pages";
+    if (s.includes("whatsapp")) return "whatsapp";
+    if (s.includes("instagram")) return "instagram_ads";
+    return s;
+  };
+
+  const filteredLeads = useMemo(() => {
+    const list = leadsQuery.data ?? [];
+    return list.filter((l) => {
       if (status !== "All" && l.status !== status) return false;
       if (!l.name.toLowerCase().includes(q.toLowerCase())) return false;
       if (activeSourceKey && getLeadSourceStableKey(l) !== activeSourceKey) return false;
@@ -120,12 +149,36 @@ function LeadsPage() {
       if (dateFrom || dateTo) {
         const ts = parseDbUtcTimestamp(l.received_at || l.created_at);
         if (!ts) return false;
-        const dateStr = ts.toISOString().slice(0, 10); // YYYY-MM-DD UTC
+        const dateStr = ts.toISOString().slice(0, 10);
         if (dateFrom && dateStr < dateFrom) return false;
         if (dateTo && dateStr > dateTo) return false;
       }
       return true;
     });
+  }, [
+    leadsQuery.data,
+    status,
+    q,
+    activeSourceKey,
+    canFilterAssignee,
+    assignedFilter,
+    dateFrom,
+    dateTo,
+  ]);
+
+  const pagination = useDisplayPagination(filteredLeads, 10);
+  const visibleLeadIds = useMemo(
+    () => pagination.paginatedItems.map((l) => l.id),
+    [pagination.paginatedItems],
+  );
+  const allFilteredLeadIds = useMemo(() => filteredLeads.map((l) => l.id), [filteredLeads]);
+
+  const handleExportCsv = () => {
+    const list = leadsQuery.data || [];
+    if (list.length === 0) {
+      toast.error("No leads available to export.");
+      return;
+    }
 
     const headers = [
       "ID",
@@ -142,7 +195,7 @@ function LeadsPage() {
       "Created At",
     ];
 
-    const rows = filteredForExport.map((l) => [
+    const rows = filteredLeads.map((l) => [
       l.id,
       l.name,
       l.phone || "",
@@ -162,27 +215,7 @@ function LeadsPage() {
       headers,
       rows,
     });
-    toast.success(`Exported ${filteredForExport.length} leads to CSV.`);
-  };
-
-  const membersQuery = useQuery({
-    queryKey: qk.members(workspace.id),
-    queryFn: () => listMembers(workspace.id),
-    enabled: !!workspace.id,
-  });
-  const members = membersQuery.data ?? [];
-  const memberMap = new Map(members.map((m) => [m.id, m.full_name]));
-
-  const getLeadSourceStableKey = (lead: Lead): string => {
-    if (lead.source_stable_key) return lead.source_stable_key;
-    const s = (lead.source || "").toLowerCase();
-    if (s.includes("meta") || s.includes("facebook")) return "meta_ads";
-    if (s.includes("google")) return "google_ads";
-    if (s.includes("website")) return "website_forms";
-    if (s.includes("landing")) return "landing_pages";
-    if (s.includes("whatsapp")) return "whatsapp";
-    if (s.includes("instagram")) return "instagram_ads";
-    return s;
+    toast.success(`Exported ${filteredLeads.length} leads to CSV.`);
   };
 
   return (
@@ -424,28 +457,40 @@ function LeadsPage() {
         )}
       </div>
 
+      {/* Bulk Multi-Select Action Bar */}
+      {canAssign && (
+        <BulkSelectionBar
+          selectedCount={selection.selectedCount}
+          visibleIds={visibleLeadIds}
+          allFilteredIds={allFilteredLeadIds}
+          selectedVisibleCount={selection.countSelectedIn(allFilteredLeadIds)}
+          entitySingular="lead"
+          entityPlural="leads"
+          onSelectAllFiltered={() => selection.selectAll(allFilteredLeadIds)}
+          onClearSelection={() => selection.deselectAll()}
+          onKeepVisibleOnly={() =>
+            selection.replaceSelection(
+              selection.selectedIds.filter((id) => allFilteredLeadIds.includes(id)),
+            )
+          }
+          actions={
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => setBulkAssignOpen(true)}
+            >
+              <Users className="mr-1.5 h-3.5 w-3.5" />
+              Assign / Reassign
+            </Button>
+          }
+        />
+      )}
+
       {/* Leads List */}
       <DataState query={leadsQuery} loadingLabel="Loading leads…">
-        {(leads) => {
-          const rows = leads.filter((l) => {
-            if (status !== "All" && l.status !== status) return false;
-            if (!l.name.toLowerCase().includes(q.toLowerCase())) return false;
-            if (activeSourceKey && getLeadSourceStableKey(l) !== activeSourceKey) return false;
-            if (canFilterAssignee && assignedFilter !== "all") {
-              if (assignedFilter === "unassigned" && l.assigned_to) return false;
-              if (assignedFilter !== "unassigned" && l.assigned_to !== assignedFilter) return false;
-            }
-            if (dateFrom || dateTo) {
-              const ts = parseDbUtcTimestamp(l.received_at || l.created_at);
-              if (!ts) return false;
-              const dateStr = ts.toISOString().slice(0, 10); // YYYY-MM-DD UTC
-              if (dateFrom && dateStr < dateFrom) return false;
-              if (dateTo && dateStr > dateTo) return false;
-            }
-            return true;
-          });
-
-          if (rows.length === 0) {
+        {() => {
+          if (filteredLeads.length === 0) {
             return (
               <EmptyState
                 icon={Sparkles}
@@ -456,121 +501,185 @@ function LeadsPage() {
             );
           }
 
+          const allVisibleSelected = selection.isAllSelected(visibleLeadIds);
+          const someVisibleSelected = selection.isIndeterminate(visibleLeadIds);
+
           return (
             <SectionCard bodyClassName="p-0">
-              <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
-                <span className="text-muted-foreground">
-                  Showing <strong className="text-foreground">{rows.length}</strong> lead{rows.length === 1 ? "" : "s"}
-                </span>
-              </div>
+              <DisplayRecordsHeader
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                pageSize={pagination.pageSize}
+                pageSizeOptions={pagination.pageSizeOptions}
+                onPageSizeChange={pagination.handlePageSizeChange}
+                entitySingular="lead"
+                entityPlural="leads"
+                leftExtra={
+                  canAssign ? (
+                    <label className="flex items-center gap-2 cursor-pointer select-none">
+                      <Checkbox
+                        checked={
+                          allVisibleSelected
+                            ? true
+                            : someVisibleSelected
+                              ? "indeterminate"
+                              : false
+                        }
+                        onCheckedChange={() => selection.toggleAll(visibleLeadIds)}
+                        aria-label="Select all visible leads"
+                      />
+                      <span className="text-xs font-medium text-foreground">
+                        {allVisibleSelected ? "Deselect page" : "Select page"}
+                      </span>
+                    </label>
+                  ) : null
+                }
+              />
               <ul className="divide-border divide-y">
-                {rows.map((l) => (
-                  <li key={l.id} className="hover:bg-accent/40 transition-colors">
-                    <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
-                      {/* Clickable main link */}
-                      <Link
-                        to="/app/leads/$leadId"
-                        params={{ leadId: l.id }}
-                        className="min-w-0 flex-1 block"
-                      >
-                        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-semibold hover:text-primary transition-colors">
-                              {l.name}
-                            </p>
-                            <p className="text-muted-foreground truncate text-xs mt-0.5">
-                              {l.requirement || "No requirement specified"} ·{" "}
-                              {formatMoney(
-                                l.budget,
-                                (l.currency ?? workspace.currency) as any,
-                                true,
-                              )}
-                            </p>
-                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                              <StatusBadge label={l.source_option_name || l.source} tone="info" />
-                              {l.campaign && <StatusBadge label={l.campaign} tone="neutral" />}
-                              {l.external_id && (
-                                <StatusBadge label={l.external_id} tone="neutral" />
-                              )}
-                              {l.created_by && memberMap.get(l.created_by) && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 border border-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300">
-                                  By: {memberMap.get(l.created_by)}
+                {pagination.paginatedItems.map((l) => {
+                  const checked = selection.isSelected(l.id);
+                  return (
+                    <li
+                      key={l.id}
+                      className={
+                        "hover:bg-accent/40 transition-colors " +
+                        (checked ? "bg-primary/5" : "")
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
+                        {canAssign && (
+                          <div
+                            className="shrink-0 pt-0.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <Checkbox
+                              checked={checked}
+                              onCheckedChange={() => selection.toggleItem(l.id)}
+                              aria-label={`Select lead ${l.name}`}
+                            />
+                          </div>
+                        )}
+                        {/* Clickable main link */}
+                        <Link
+                          to="/app/leads/$leadId"
+                          params={{ leadId: l.id }}
+                          className="min-w-0 flex-1 block"
+                        >
+                          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold hover:text-primary transition-colors">
+                                {l.name}
+                              </p>
+                              <p className="text-muted-foreground truncate text-xs mt-0.5">
+                                {l.requirement || "No requirement specified"} ·{" "}
+                                {formatMoney(
+                                  l.budget,
+                                  (l.currency ?? workspace.currency) as any,
+                                  true,
+                                )}
+                              </p>
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                <StatusBadge label={l.source_option_name || l.source} tone="info" />
+                                {l.campaign && <StatusBadge label={l.campaign} tone="neutral" />}
+                                {l.external_id && (
+                                  <StatusBadge label={l.external_id} tone="neutral" />
+                                )}
+                                {l.created_by && memberMap.get(l.created_by) && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 border border-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300">
+                                    By: {memberMap.get(l.created_by)}
+                                  </span>
+                                )}
+                                <span className="inline-flex items-center gap-1 rounded-full bg-muted border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
+                                  Assigned:{" "}
+                                  {l.assigned_to
+                                    ? memberMap.get(l.assigned_to) || "Assigned"
+                                    : "Unassigned"}
                                 </span>
-                              )}
-                              <span className="inline-flex items-center gap-1 rounded-full bg-muted border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-                                Assigned:{" "}
-                                {l.assigned_to
-                                  ? memberMap.get(l.assigned_to) || "Assigned"
-                                  : "Unassigned"}
-                              </span>
+                              </div>
+                            </div>
+
+                            <div className="shrink-0 text-right">
+                              <StatusBadge label={l.status} />
+                              <p className="text-muted-foreground mt-1.5 text-[11px]">
+                                Score:{" "}
+                                <span className="font-semibold text-foreground">{l.score}</span>
+                              </p>
+                              <p className="text-muted-foreground text-[11px] mt-0.5">
+                                {l.next_follow_up
+                                  ? `Follow-up: ${formatDateTime(l.next_follow_up)}`
+                                  : `Received ${formatDateTime(l.received_at)}`}
+                              </p>
                             </div>
                           </div>
+                        </Link>
 
-                          <div className="shrink-0 text-right">
-                            <StatusBadge label={l.status} />
-                            <p className="text-muted-foreground mt-1.5 text-[11px]">
-                              Score:{" "}
-                              <span className="font-semibold text-foreground">{l.score}</span>
-                            </p>
-                            <p className="text-muted-foreground text-[11px] mt-0.5">
-                              {l.next_follow_up
-                                ? `Follow-up: ${formatDateTime(l.next_follow_up)}`
-                                : `Received ${formatDateTime(l.received_at)}`}
-                            </p>
-                          </div>
-                        </div>
-                      </Link>
-
-                      {/* Row Action Dropdown */}
-                      <div className="shrink-0 ml-2">
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-8 w-8 text-muted-foreground"
-                            >
-                              <MoreVertical className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem asChild>
-                              <Link to="/app/leads/$leadId" params={{ leadId: l.id }}>
-                                <ChevronRight className="mr-2 h-4 w-4" /> View Details
-                              </Link>
-                            </DropdownMenuItem>
-                            {canAssign && (
-                              <DropdownMenuItem onClick={() => setAssigningLead(l)}>
-                                <UserCheck className="mr-2 h-4 w-4" />{" "}
-                                {l.assigned_to ? "Reassign Lead" : "Assign Lead"}
+                        {/* Row Action Dropdown */}
+                        <div className="shrink-0 ml-2">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-muted-foreground"
+                              >
+                                <MoreVertical className="h-4 w-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem asChild>
+                                <Link to="/app/leads/$leadId" params={{ leadId: l.id }}>
+                                  <ChevronRight className="mr-2 h-4 w-4" /> View Details
+                                </Link>
                               </DropdownMenuItem>
-                            )}
-                            <DropdownMenuItem onClick={() => setEditingLead(l)}>
-                              <Edit className="mr-2 h-4 w-4" /> Edit Lead
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => setFollowUpLead(l)}>
-                              <CalendarClock className="mr-2 h-4 w-4" /> Schedule Follow-Up
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
-                              className="text-destructive focus:text-destructive"
-                              onClick={() => setDeletingLead(l)}
-                            >
-                              <Trash2 className="mr-2 h-4 w-4" /> Delete Lead
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
+                              {canAssign && (
+                                <DropdownMenuItem onClick={() => setAssigningLead(l)}>
+                                  <UserCheck className="mr-2 h-4 w-4" />{" "}
+                                  {l.assigned_to ? "Reassign Lead" : "Assign Lead"}
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuItem onClick={() => setEditingLead(l)}>
+                                <Edit className="mr-2 h-4 w-4" /> Edit Lead
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => setFollowUpLead(l)}>
+                                <CalendarClock className="mr-2 h-4 w-4" /> Schedule Follow-Up
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                className="text-destructive focus:text-destructive"
+                                onClick={() => setDeletingLead(l)}
+                              >
+                                <Trash2 className="mr-2 h-4 w-4" /> Delete Lead
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
+              <PaginationFooter
+                page={pagination.page}
+                totalPages={pagination.totalPages}
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                onPageChange={pagination.setPage}
+              />
             </SectionCard>
           );
         }}
       </DataState>
 
       {/* Row Action Dialogs */}
+      <BulkAssignDialog
+        open={bulkAssignOpen}
+        onOpenChange={setBulkAssignOpen}
+        entityType="lead"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
       {assigningLead && (
         <AssignLeadDialog
           open={!!assigningLead}

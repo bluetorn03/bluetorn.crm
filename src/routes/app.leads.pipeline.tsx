@@ -59,6 +59,7 @@ function PipelinePage() {
     queryKey: qk.members(workspace.id),
     queryFn: () => listMembers(workspace.id),
     enabled: !!workspace.id && canFilterAssignee,
+    staleTime: 5 * 60 * 1000,
   });
   const members = membersQuery.data ?? [];
 

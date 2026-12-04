@@ -8,6 +8,7 @@ export const getRouter = () => {
     defaultOptions: {
       queries: {
         staleTime: 2 * 60 * 1000,
+        gcTime: 15 * 60 * 1000,
         refetchOnWindowFocus: false,
         retry: (failureCount, error) => {
           if (failureCount >= 1) return false;
@@ -31,7 +32,9 @@ export const getRouter = () => {
     routeTree,
     context: { queryClient },
     scrollRestoration: true,
-    defaultPreloadStaleTime: 0,
+    defaultPreload: "intent",
+    defaultPreloadDelay: 50,
+    defaultPreloadStaleTime: 30 * 1000,
   });
 
   return router;

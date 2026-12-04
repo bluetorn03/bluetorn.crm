@@ -54,10 +54,11 @@ export type Member = {
 export const listMembersFn = createServerFn({ method: "GET" })
   .middleware([requireMySqlAuth])
   .validator((input: { workspaceId: string }) => input)
-  .handler(async ({ data }): Promise<Member[]> => {
+  .handler(async ({ data, context }): Promise<Member[]> => {
+    const wsId = getTargetWorkspaceId(data.workspaceId, context);
     return query<Member>(
       "SELECT id, user_code, full_name, email, is_active FROM profiles WHERE workspace_id = ? ORDER BY full_name",
-      [data.workspaceId],
+      [wsId],
     );
   });
 
@@ -114,6 +115,291 @@ function employeeFilter(
 }
 
 /**
+ * Validates that a target assignee is either null (unassigned) or an active
+ * member belonging to the target workspace.
+ */
+async function validateTargetAssigneeInternal(
+  wsId: string,
+  assignedTo: string | null | undefined,
+): Promise<{ targetId: string | null; targetName: string }> {
+  if (!assignedTo || assignedTo === "unassigned") {
+    return { targetId: null, targetName: "Unassigned" };
+  }
+  const member = await queryOne<{ id: string; full_name: string; is_active: number | boolean }>(
+    "SELECT id, full_name, is_active FROM profiles WHERE id = ? AND workspace_id = ? LIMIT 1",
+    [assignedTo, wsId],
+  );
+  if (!member) {
+    throw new Error("Validation error: Selected team member does not belong to this workspace.");
+  }
+  if (!member.is_active) {
+    throw new Error("Validation error: Cannot assign records to an inactive team member.");
+  }
+  return { targetId: member.id, targetName: member.full_name };
+}
+
+export type BulkAssignEntityType = "lead" | "customer" | "property" | "task" | "invoice";
+
+export interface BulkAssignResult {
+  updatedCount: number;
+  skippedCount: number;
+  unchangedCount: number;
+  skippedReasons: string[];
+  targetAssigneeName: string;
+}
+
+const BULK_ASSIGN_ENTITY_META: Record<
+  BulkAssignEntityType,
+  {
+    table: string;
+    labelCol: string;
+    singular: string;
+    plural: string;
+    hasAssignedAt: boolean;
+    hasStatus: boolean;
+  }
+> = {
+  lead: {
+    table: "leads",
+    labelCol: "name",
+    singular: "lead",
+    plural: "leads",
+    hasAssignedAt: true,
+    hasStatus: true,
+  },
+  customer: {
+    table: "customers",
+    labelCol: "name",
+    singular: "customer",
+    plural: "customers",
+    hasAssignedAt: true,
+    hasStatus: true,
+  },
+  property: {
+    table: "properties",
+    labelCol: "name",
+    singular: "property",
+    plural: "properties",
+    hasAssignedAt: true,
+    hasStatus: true,
+  },
+  task: {
+    table: "tasks",
+    labelCol: "title",
+    singular: "task",
+    plural: "tasks",
+    hasAssignedAt: true,
+    hasStatus: true,
+  },
+  invoice: {
+    table: "invoices",
+    labelCol: "invoice_number",
+    singular: "invoice",
+    plural: "invoices",
+    hasAssignedAt: false,
+    hasStatus: true,
+  },
+};
+
+export async function bulkAssignRecordsCore(
+  context: CrmServerAuthContext,
+  data: {
+    workspaceId?: string;
+    entityType: BulkAssignEntityType;
+    ids: string[];
+    assignedTo: string | null;
+  },
+): Promise<BulkAssignResult> {
+  assertNotViewingAs(context, "Bulk assignment");
+
+  if (isEmployee(context)) {
+    throw new Error("Unauthorized: Only owners or managers can bulk assign records.");
+  }
+
+  const meta = BULK_ASSIGN_ENTITY_META[data.entityType];
+  if (!meta) {
+    throw new Error(`Invalid entity type for bulk assignment: ${String(data.entityType)}`);
+  }
+
+  const wsId = getTargetWorkspaceId(data.workspaceId, context);
+
+  if (data.entityType === "invoice") {
+    await assertPermission(context, "finance.invoices.edit", wsId);
+  }
+
+  const uniqueIds = Array.from(
+    new Set((data.ids || []).filter((id): id is string => typeof id === "string" && id.trim().length > 0)),
+  );
+  if (uniqueIds.length === 0) {
+    throw new Error("Please select at least one record.");
+  }
+  if (uniqueIds.length > 200) {
+    throw new Error("You can bulk assign up to 200 records at a time.");
+  }
+
+  const { targetId, targetName } = await validateTargetAssigneeInternal(wsId, data.assignedTo);
+  const nowUtcStr = new Date().toISOString().slice(0, 19).replace("T", " ");
+
+  const txResult = await transaction(async (conn) => {
+    const placeholders = uniqueIds.map(() => "?").join(", ");
+    const [existingRows] = await conn.execute(
+      `SELECT id, assigned_to, ${meta.labelCol} AS label, status
+       FROM \`${meta.table}\`
+       WHERE workspace_id = ? AND id IN (${placeholders})
+       FOR UPDATE`,
+      [wsId, ...uniqueIds],
+    );
+
+    const rows = existingRows as Array<{
+      id: string;
+      assigned_to: string | null;
+      label: string | null;
+      status: string | null;
+    }>;
+
+    const missingCount = uniqueIds.length - rows.length;
+    const skippedReasons: string[] = [];
+    if (missingCount > 0) {
+      skippedReasons.push(`${missingCount} record(s) not found or outside workspace`);
+    }
+
+    let eligibleRows = rows;
+    let cancelledCount = 0;
+    if (data.entityType === "invoice") {
+      eligibleRows = rows.filter((r) => r.status !== "Cancelled");
+      cancelledCount = rows.length - eligibleRows.length;
+      if (cancelledCount > 0) {
+        skippedReasons.push(`${cancelledCount} cancelled invoice(s) cannot be reassigned`);
+      }
+    }
+
+    const changedRows = eligibleRows.filter((r) => (r.assigned_to ?? null) !== targetId);
+    const unchangedCount = eligibleRows.length - changedRows.length;
+    const skippedCount = missingCount + cancelledCount;
+
+    if (changedRows.length === 0) {
+      return {
+        updatedCount: 0,
+        skippedCount,
+        unchangedCount,
+        skippedReasons,
+        changedRows,
+      };
+    }
+
+    const changedIds = changedRows.map((r) => r.id);
+    const updatePlaceholders = changedIds.map(() => "?").join(", ");
+
+    if (meta.hasAssignedAt) {
+      await conn.execute(
+        `UPDATE \`${meta.table}\`
+         SET assigned_to = ?, assigned_at = ?
+         WHERE workspace_id = ? AND id IN (${updatePlaceholders})`,
+        [targetId, targetId ? nowUtcStr : null, wsId, ...changedIds],
+      );
+    } else {
+      await conn.execute(
+        `UPDATE \`${meta.table}\`
+         SET assigned_to = ?, updated_by = ?
+         WHERE workspace_id = ? AND id IN (${updatePlaceholders})`,
+        [targetId, context.userId, wsId, ...changedIds],
+      );
+    }
+
+    if (data.entityType === "lead") {
+      const note = targetId ? `Bulk assigned to ${targetName}` : "Bulk unassigned";
+      const actPlaceholders = changedIds.map(() => "(?, ?, ?, 'Assignment', ?, ?, ?)").join(", ");
+      const actParams: (string | null)[] = [];
+      for (const leadId of changedIds) {
+        actParams.push(uuid(), wsId, leadId, note, context.userId ?? null, context.role ?? null);
+      }
+      await conn.execute(
+        `INSERT INTO lead_activities (id, workspace_id, lead_id, type, note, actor_id, actor_label)
+         VALUES ${actPlaceholders}`,
+        actParams,
+      );
+    }
+
+    return {
+      updatedCount: changedRows.length,
+      skippedCount,
+      unchangedCount,
+      skippedReasons,
+      changedRows,
+    };
+  });
+
+  if (txResult.updatedCount > 0) {
+    const action = `${data.entityType}.bulk_${targetId ? "assigned" : "unassigned"}`;
+    const summary = targetId
+      ? `Bulk assigned ${txResult.updatedCount} ${txResult.updatedCount === 1 ? meta.singular : meta.plural} to ${targetName}`
+      : `Bulk unassigned ${txResult.updatedCount} ${txResult.updatedCount === 1 ? meta.singular : meta.plural}`;
+
+    await recordAuditEvent({
+      action,
+      status: "success",
+      workspaceId: wsId,
+      actorId: context.userId,
+      actorLabel: context.role,
+      entityType: data.entityType,
+      entityId: txResult.updatedCount === 1 ? txResult.changedRows[0]!.id : null,
+      summary,
+      metadata: {
+        count: txResult.updatedCount,
+        skippedCount: txResult.skippedCount,
+        unchangedCount: txResult.unchangedCount,
+        targetAssignedTo: targetId,
+        targetAssigneeName: targetName,
+        ids: txResult.changedRows.map((r) => r.id),
+      },
+    });
+
+    if (targetId && targetId !== context.userId) {
+      const labelCap = meta.singular.charAt(0).toUpperCase() + meta.singular.slice(1);
+      const firstLabel = txResult.changedRows[0]?.label || meta.singular;
+      const notifTitle =
+        txResult.updatedCount === 1
+          ? `${labelCap} "${firstLabel}" assigned to you`
+          : `${txResult.updatedCount} ${meta.plural} assigned to you`;
+
+      await createNotificationInternal({
+        workspaceId: wsId,
+        userId: targetId,
+        type: `${data.entityType}_assigned`,
+        title: notifTitle,
+        message:
+          txResult.updatedCount > 1
+            ? `Bulk assigned by ${context.role}. Click to view ${meta.plural}.`
+            : null,
+        entityType: data.entityType,
+        entityId: txResult.updatedCount === 1 ? txResult.changedRows[0]!.id : null,
+        createdBy: context.userId,
+      });
+    }
+  }
+
+  return {
+    updatedCount: txResult.updatedCount,
+    skippedCount: txResult.skippedCount,
+    unchangedCount: txResult.unchangedCount,
+    skippedReasons: txResult.skippedReasons,
+    targetAssigneeName: targetName,
+  };
+}
+
+export const bulkAssignRecordsFn = createServerFn({ method: "POST" })
+  .middleware([requireMySqlAuth])
+  .validator(
+    (input: {
+      workspaceId?: string;
+      entityType: BulkAssignEntityType;
+      ids: string[];
+      assignedTo: string | null;
+    }) => input,
+  )
+  .handler(async ({ data, context }) => bulkAssignRecordsCore(context, data));
+
+/**
  * Normalizes ISO or Date-like timestamp strings into canonical UTC MySQL DATETIME ("YYYY-MM-DD HH:MM:SS").
  * Ensures compatibility with strict-mode MariaDB/MySQL DATETIME columns.
  */
@@ -123,7 +409,6 @@ function toMysqlDateTimeUtc(input: string | Date | null | undefined): string | n
   if (!parsed) return typeof input === "string" ? input : null;
   return parsed.toISOString().slice(0, 19).replace("T", " ");
 }
-
 /**
  * Internal helper to create a targeted notification.
  * Notifications are always scoped to workspace + specific user.
@@ -167,7 +452,13 @@ export const listCustomersFn = createServerFn({ method: "GET" })
   .validator((input: { workspaceId: string }) => input)
   .handler(async ({ data, context }): Promise<Customer[]> => {
     const wsId = getTargetWorkspaceId(data.workspaceId, context);
-    const ef = employeeFilter(context);
+    let ef = employeeFilter(context);
+    if (isEmployee(context) && ef.sql) {
+      const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+      if (canViewAll) {
+        ef = { sql: "", params: [] };
+      }
+    }
     return query<Customer>(
       `SELECT * FROM customers WHERE workspace_id = ?${ef.sql} ORDER BY created_at DESC`,
       [wsId, ...ef.params],
@@ -280,7 +571,13 @@ export const updateCustomerFn = createServerFn({ method: "POST" })
     const wsId = getTargetWorkspaceId(undefined, context);
 
     // 1. Fetch existing to detect assignment change & check permissions
-    const existing = await queryOne<Customer>("SELECT * FROM customers WHERE id = ?", [data.id]);
+    const existing =
+      context.role === "super_admin"
+        ? await queryOne<Customer>("SELECT * FROM customers WHERE id = ?", [data.id])
+        : await queryOne<Customer>("SELECT * FROM customers WHERE id = ? AND workspace_id = ?", [
+            data.id,
+            wsId,
+          ]);
     if (!existing) throw new Error("Customer not found");
 
     // Employee isolation check
@@ -292,10 +589,13 @@ export const updateCustomerFn = createServerFn({ method: "POST" })
 
     // If assigned_to is changing, verify authorization & inject assigned_at
     if (data.patch.assigned_to !== undefined && data.patch.assigned_to !== existing.assigned_to) {
+      assertNotViewingAs(context, "Customer assignment");
       if (isEmployee(context)) {
         throw new Error("Unauthorized: Only owners or managers can assign or reassign customers.");
       }
-      (data.patch as any).assigned_at = data.patch.assigned_to
+      const { targetId } = await validateTargetAssigneeInternal(wsId, data.patch.assigned_to);
+      data.patch.assigned_to = targetId;
+      (data.patch as any).assigned_at = targetId
         ? new Date().toISOString().slice(0, 19).replace("T", " ")
         : null;
     }
@@ -406,7 +706,13 @@ export const listPropertiesFn = createServerFn({ method: "GET" })
   .validator((input: { workspaceId: string }) => input)
   .handler(async ({ data, context }): Promise<Property[]> => {
     const wsId = getTargetWorkspaceId(data.workspaceId, context);
-    const ef = employeeFilter(context);
+    let ef = employeeFilter(context);
+    if (isEmployee(context) && ef.sql) {
+      const canViewAll = await checkPermission(context, "view.allRecords", wsId);
+      if (canViewAll) {
+        ef = { sql: "", params: [] };
+      }
+    }
     const rows = await query<any>(
       `SELECT * FROM properties WHERE workspace_id = ?${ef.sql} ORDER BY created_at DESC`,
       [wsId, ...ef.params],
@@ -528,7 +834,13 @@ export const updatePropertyFn = createServerFn({ method: "POST" })
     const wsId = getTargetWorkspaceId(undefined, context);
 
     // 1. Fetch existing to detect assignment change & check permissions
-    const existing = await queryOne<Property>("SELECT * FROM properties WHERE id = ?", [data.id]);
+    const existing =
+      context.role === "super_admin"
+        ? await queryOne<Property>("SELECT * FROM properties WHERE id = ?", [data.id])
+        : await queryOne<Property>("SELECT * FROM properties WHERE id = ? AND workspace_id = ?", [
+            data.id,
+            wsId,
+          ]);
     if (!existing) throw new Error("Property not found");
 
     // Employee isolation check
@@ -540,10 +852,13 @@ export const updatePropertyFn = createServerFn({ method: "POST" })
 
     // If assigned_to is changing, verify authorization & inject assigned_at
     if (data.patch.assigned_to !== undefined && data.patch.assigned_to !== existing.assigned_to) {
+      assertNotViewingAs(context, "Property assignment");
       if (isEmployee(context)) {
         throw new Error("Unauthorized: Only owners or managers can assign or reassign properties.");
       }
-      (data.patch as any).assigned_at = data.patch.assigned_to
+      const { targetId } = await validateTargetAssigneeInternal(wsId, data.patch.assigned_to);
+      data.patch.assigned_to = targetId;
+      (data.patch as any).assigned_at = targetId
         ? new Date().toISOString().slice(0, 19).replace("T", " ")
         : null;
     }
@@ -1058,7 +1373,13 @@ export async function updateLeadCore(
   const wsId = getTargetWorkspaceId(undefined, context);
 
   // 1. Fetch current lead
-  const existingLead = await queryOne<Lead>("SELECT * FROM leads WHERE id = ?", [data.id]);
+  const existingLead =
+    context.role === "super_admin"
+      ? await queryOne<Lead>("SELECT * FROM leads WHERE id = ?", [data.id])
+      : await queryOne<Lead>("SELECT * FROM leads WHERE id = ? AND workspace_id = ?", [
+          data.id,
+          wsId,
+        ]);
   if (!existingLead) throw new Error("Lead not found");
 
   // Employee isolation check
@@ -1125,11 +1446,18 @@ export async function updateLeadCore(
   }
 
   // If assigned_to is changing, verify authorization & inject assigned_at
-  if (data.patch.assigned_to !== undefined && data.patch.assigned_to !== existingLead.assigned_to) {
+  let assignmentChangedToName: string | null = null;
+  const assignmentChanged =
+    data.patch.assigned_to !== undefined && data.patch.assigned_to !== existingLead.assigned_to;
+  if (assignmentChanged) {
+    assertNotViewingAs(context, "Lead assignment");
     if (isEmployee(context)) {
       throw new Error("Unauthorized: Only owners or managers can assign or reassign leads.");
     }
-    (data.patch as any).assigned_at = data.patch.assigned_to
+    const { targetId, targetName } = await validateTargetAssigneeInternal(wsId, data.patch.assigned_to);
+    data.patch.assigned_to = targetId;
+    assignmentChangedToName = targetName;
+    (data.patch as any).assigned_at = targetId
       ? new Date().toISOString().slice(0, 19).replace("T", " ")
       : null;
   }
@@ -1210,6 +1538,24 @@ export async function updateLeadCore(
     }
   }
 
+  // Log lead activity if assignment changed
+  if (assignmentChanged) {
+    await execute(
+      `INSERT INTO lead_activities (id, workspace_id, lead_id, type, note, actor_id, actor_label)
+       VALUES (?, ?, ?, 'Assignment', ?, ?, ?)`,
+      [
+        uuid(),
+        wsId,
+        data.id,
+        data.patch.assigned_to
+          ? `Assigned to ${assignmentChangedToName || "team member"}`
+          : "Lead unassigned",
+        context.userId,
+        context.role,
+      ],
+    );
+  }
+
   // Audit log
   let action = "lead.updated";
   let summary = `Lead "${updatedLead.name}" updated`;
@@ -1228,8 +1574,11 @@ export async function updateLeadCore(
     }
   } else if (data.patch.status && data.patch.status !== existingLead.status) {
     summary = `Lead "${updatedLead.name}" status changed from "${existingLead.status}" to "${updatedLead.status}"`;
-  } else if (data.patch.assigned_to && data.patch.assigned_to !== existingLead.assigned_to) {
-    summary = `Lead "${updatedLead.name}" reassigned`;
+  } else if (assignmentChanged) {
+    action = data.patch.assigned_to ? "lead.assigned" : "lead.unassigned";
+    summary = data.patch.assigned_to
+      ? `Lead "${updatedLead.name}" assigned to ${assignmentChangedToName || "team member"}`
+      : `Lead "${updatedLead.name}" unassigned`;
   }
 
   await recordAuditEvent({
@@ -1932,7 +2281,13 @@ export const updateTaskFn = createServerFn({ method: "POST" })
     const wsId = getTargetWorkspaceId(undefined, context);
 
     // 1. Fetch existing to detect assignment change & check permissions
-    const existing = await queryOne<Task>("SELECT * FROM tasks WHERE id = ?", [data.id]);
+    const existing =
+      context.role === "super_admin"
+        ? await queryOne<Task>("SELECT * FROM tasks WHERE id = ?", [data.id])
+        : await queryOne<Task>("SELECT * FROM tasks WHERE id = ? AND workspace_id = ?", [
+            data.id,
+            wsId,
+          ]);
     if (!existing) throw new Error("Task not found");
 
     // Employee isolation check
@@ -1944,10 +2299,13 @@ export const updateTaskFn = createServerFn({ method: "POST" })
 
     // If assigned_to is changing, verify authorization & inject assigned_at
     if (data.patch.assigned_to !== undefined && data.patch.assigned_to !== existing.assigned_to) {
+      assertNotViewingAs(context, "Task assignment");
       if (isEmployee(context)) {
         throw new Error("Unauthorized: Only owners or managers can assign or reassign tasks.");
       }
-      (data.patch as any).assigned_at = data.patch.assigned_to
+      const { targetId } = await validateTargetAssigneeInternal(wsId, data.patch.assigned_to);
+      data.patch.assigned_to = targetId;
+      (data.patch as any).assigned_at = targetId
         ? new Date().toISOString().slice(0, 19).replace("T", " ")
         : null;
     }
@@ -3800,7 +4158,7 @@ export const listWorkspaceAuditLogsFn = createServerFn({ method: "GET" })
     const total = countRow?.c ?? 0;
 
     const page = Math.max(1, Number(data.page || 1));
-    const pageSize = Math.min(100, Math.max(10, Number(data.pageSize || 25)));
+    const pageSize = Math.min(5000, Math.max(10, Number(data.pageSize || 10)));
     const totalPages = Math.ceil(total / pageSize) || 1;
     const offset = (page - 1) * pageSize;
 
@@ -3991,28 +4349,17 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
       ? "SELECT COUNT(*) as c FROM leads WHERE workspace_id = ? AND status = 'New' AND (assigned_to = ? OR created_by = ?)"
       : "SELECT COUNT(*) as c FROM leads WHERE workspace_id = ? AND status = 'New'";
     const newLeadsParams = isEmp ? [wsId, userId, userId] : [wsId];
-    const newLeadsRow = await queryOne<{ c: number }>(newLeadsSql, newLeadsParams);
 
     const pendingFollowUpsSql = isEmp
       ? "SELECT COUNT(*) as c FROM leads WHERE workspace_id = ? AND status NOT IN ('Won', 'Lost') AND next_follow_up IS NOT NULL AND (assigned_to = ? OR created_by = ?)"
       : "SELECT COUNT(*) as c FROM leads WHERE workspace_id = ? AND status NOT IN ('Won', 'Lost') AND next_follow_up IS NOT NULL";
     const pendingFollowUpsParams = isEmp ? [wsId, userId, userId] : [wsId];
-    const pendingFollowUpsRow = await queryOne<{ c: number }>(
-      pendingFollowUpsSql,
-      pendingFollowUpsParams,
-    );
 
     const stages = ["New", "Contacted", "Interested", "Visit / Meeting", "Negotiation", "Won"];
     const stageSql = isEmp
       ? "SELECT status, COUNT(*) as c FROM leads WHERE workspace_id = ? AND (assigned_to = ? OR created_by = ?) GROUP BY status"
       : "SELECT status, COUNT(*) as c FROM leads WHERE workspace_id = ? GROUP BY status";
     const stageParams = isEmp ? [wsId, userId, userId] : [wsId];
-    const stageCounts = await query<{ status: string; c: number }>(stageSql, stageParams);
-    const countMap = new Map(stageCounts.map((r) => [r.status, Number(r.c)]));
-    const pipelineSnapshot = stages.map((stage) => ({
-      stage,
-      count: countMap.get(stage) || 0,
-    }));
 
     let taskSql = "SELECT * FROM tasks WHERE workspace_id = ? AND status = 'Open'";
     const taskParams: unknown[] = [wsId];
@@ -4021,14 +4368,11 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
       taskParams.push(userId, userId);
     }
     taskSql += " ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at ASC LIMIT 10";
-    const openTasks = await query<Task>(taskSql, taskParams);
 
-    // Tasks due today count (respecting employee assignment)
     const tasksDueSql = isEmp
       ? "SELECT COUNT(*) as c FROM tasks WHERE workspace_id = ? AND status = 'Open' AND (assigned_to = ? OR created_by = ?) AND due_at IS NOT NULL AND DATE(due_at) <= CURDATE()"
       : "SELECT COUNT(*) as c FROM tasks WHERE workspace_id = ? AND status = 'Open' AND due_at IS NOT NULL AND DATE(due_at) <= CURDATE()";
     const tasksDueParams = isEmp ? [wsId, userId, userId] : [wsId];
-    const tasksDueRow = await queryOne<{ c: number }>(tasksDueSql, tasksDueParams);
 
     let eventSql = "SELECT * FROM calendar_events WHERE workspace_id = ? AND status = 'Scheduled'";
     const eventParams: unknown[] = [wsId];
@@ -4037,28 +4381,52 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
       eventParams.push(userId, userId);
     }
     eventSql += " ORDER BY start_at ASC LIMIT 10";
-    const events = await query<CalendarEvent>(eventSql, eventParams);
 
-    // Upcoming visits count (respecting employee assignment)
     const upcomingVisitsSql = isEmp
       ? "SELECT COUNT(*) as c FROM calendar_events WHERE workspace_id = ? AND status = 'Scheduled' AND (assigned_to = ? OR created_by = ?) AND start_at >= NOW()"
       : "SELECT COUNT(*) as c FROM calendar_events WHERE workspace_id = ? AND status = 'Scheduled' AND start_at >= NOW()";
     const upcomingVisitsParams = isEmp ? [wsId, userId, userId] : [wsId];
-    const upcomingVisitsRow = await queryOne<{ c: number }>(
-      upcomingVisitsSql,
-      upcomingVisitsParams,
-    );
 
-    let canViewFinance = false;
-    if (context.role === "owner" || context.role === "super_admin") {
-      canViewFinance = true;
-    } else {
-      const permCheck = await queryOne<{ id: string }>(
-        "SELECT id FROM user_permissions WHERE workspace_id = ? AND user_id = ? AND permission IN ('finance.view', 'view.finance', 'manage.finance') LIMIT 1",
-        [wsId, userId],
-      );
-      canViewFinance = Boolean(permCheck);
-    }
+    const activitiesSql = isEmp
+      ? `SELECT * FROM lead_activities WHERE workspace_id = ? AND (actor_id = ? OR lead_id IN (SELECT id FROM leads WHERE workspace_id = ? AND (assigned_to = ? OR created_by = ?))) ORDER BY created_at DESC LIMIT 10`
+      : `SELECT * FROM lead_activities WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 10`;
+    const activitiesParams = isEmp ? [wsId, userId, wsId, userId, userId] : [wsId];
+
+    const permPromise =
+      context.role === "owner" || context.role === "super_admin"
+        ? Promise.resolve(true)
+        : queryOne<{ id: string }>(
+            "SELECT id FROM user_permissions WHERE workspace_id = ? AND user_id = ? AND permission IN ('finance.view', 'view.finance', 'manage.finance') LIMIT 1",
+            [wsId, userId],
+          ).then(Boolean);
+
+    const [
+      newLeadsRow,
+      pendingFollowUpsRow,
+      stageCounts,
+      openTasks,
+      tasksDueRow,
+      events,
+      upcomingVisitsRow,
+      activitiesRaw,
+      canViewFinance,
+    ] = await Promise.all([
+      queryOne<{ c: number }>(newLeadsSql, newLeadsParams),
+      queryOne<{ c: number }>(pendingFollowUpsSql, pendingFollowUpsParams),
+      query<{ status: string; c: number }>(stageSql, stageParams),
+      query<Task>(taskSql, taskParams),
+      queryOne<{ c: number }>(tasksDueSql, tasksDueParams),
+      query<CalendarEvent>(eventSql, eventParams),
+      queryOne<{ c: number }>(upcomingVisitsSql, upcomingVisitsParams),
+      query<LeadActivity>(activitiesSql, activitiesParams),
+      permPromise,
+    ]);
+
+    const countMap = new Map(stageCounts.map((r) => [r.status, Number(r.c)]));
+    const pipelineSnapshot = stages.map((stage) => ({
+      stage,
+      count: countMap.get(stage) || 0,
+    }));
 
     const now = new Date();
     const firstDayOfMonth = new Date(now.getFullYear(), now.getMonth(), 1)
@@ -4071,80 +4439,90 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
     let pendingInvoicesRaw: (Invoice & { customer_name?: string })[] = [];
 
     if (canViewFinance) {
-      mtdRevRow = await queryOne<{ total: number }>(
-        "SELECT SUM(amount) as total FROM payments WHERE workspace_id = ? AND status = 'Received' AND paid_at >= ?",
-        [wsId, firstDayOfMonth],
-      );
-
-      // Outstanding balance on active issued/overdue/partially paid invoices (Excluding Draft, Cancelled, Paid)
-      pendingPayRow = await queryOne<{ total: number; c: number }>(
-        `SELECT 
-           COUNT(DISTINCT i.id) as c,
-           COALESCE(SUM(GREATEST(0, i.total - COALESCE(p.paid, 0))), 0) as total
-         FROM invoices i
-         LEFT JOIN (
-           SELECT invoice_id, SUM(amount) as paid 
-           FROM payments 
-           WHERE workspace_id = ? AND status = 'Received' 
-           GROUP BY invoice_id
-         ) p ON i.id = p.invoice_id
-         WHERE i.workspace_id = ? 
-           AND i.status NOT IN ('Draft', 'Cancelled', 'Paid')
-           AND (i.total - COALESCE(p.paid, 0)) > 0`,
-        [wsId, wsId],
-      );
-
-      pendingInvoicesRaw = await query<Invoice & { customer_name?: string }>(
-        `SELECT i.*, c.name as customer_name 
-         FROM invoices i 
-         LEFT JOIN customers c ON i.customer_id = c.id 
-         LEFT JOIN (
-           SELECT invoice_id, SUM(amount) as paid 
-           FROM payments 
-           WHERE workspace_id = ? AND status = 'Received' 
-           GROUP BY invoice_id
-         ) p ON i.id = p.invoice_id
-         WHERE i.workspace_id = ? 
-           AND i.status NOT IN ('Draft', 'Cancelled', 'Paid')
-           AND (i.total - COALESCE(p.paid, 0)) > 0
-         ORDER BY i.created_at DESC LIMIT 5`,
-        [wsId, wsId],
-      );
+      [mtdRevRow, pendingPayRow, pendingInvoicesRaw] = await Promise.all([
+        queryOne<{ total: number }>(
+          "SELECT SUM(amount) as total FROM payments WHERE workspace_id = ? AND status = 'Received' AND paid_at >= ?",
+          [wsId, firstDayOfMonth],
+        ),
+        queryOne<{ total: number; c: number }>(
+          `SELECT 
+             COUNT(DISTINCT i.id) as c,
+             COALESCE(SUM(GREATEST(0, i.total - COALESCE(p.paid, 0))), 0) as total
+           FROM invoices i
+           LEFT JOIN (
+             SELECT invoice_id, SUM(amount) as paid 
+             FROM payments 
+             WHERE workspace_id = ? AND status = 'Received' 
+             GROUP BY invoice_id
+           ) p ON i.id = p.invoice_id
+           WHERE i.workspace_id = ? 
+             AND i.status NOT IN ('Draft', 'Cancelled', 'Paid')
+             AND (i.total - COALESCE(p.paid, 0)) > 0`,
+          [wsId, wsId],
+        ),
+        query<Invoice & { customer_name?: string }>(
+          `SELECT i.*, c.name as customer_name 
+           FROM invoices i 
+           LEFT JOIN customers c ON i.customer_id = c.id 
+           LEFT JOIN (
+             SELECT invoice_id, SUM(amount) as paid 
+             FROM payments 
+             WHERE workspace_id = ? AND status = 'Received' 
+             GROUP BY invoice_id
+           ) p ON i.id = p.invoice_id
+           WHERE i.workspace_id = ? 
+             AND i.status NOT IN ('Draft', 'Cancelled', 'Paid')
+             AND (i.total - COALESCE(p.paid, 0)) > 0
+           ORDER BY i.created_at DESC LIMIT 5`,
+          [wsId, wsId],
+        ),
+      ]);
     }
 
-    const activitiesSql = isEmp
-      ? `SELECT * FROM lead_activities WHERE workspace_id = ? AND (actor_id = ? OR lead_id IN (SELECT id FROM leads WHERE workspace_id = ? AND (assigned_to = ? OR created_by = ?))) ORDER BY created_at DESC LIMIT 10`
-      : `SELECT * FROM lead_activities WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 10`;
-    const activitiesParams = isEmp ? [wsId, userId, wsId, userId, userId] : [wsId];
-    const activitiesRaw = await query<LeadActivity>(activitiesSql, activitiesParams);
-
-    const refPropIds = Array.from(
-      new Set(events.map((e) => e.property_id).filter((x): x is string => Boolean(x))),
+    // Fetch only referenced property & lead names instead of scanning entire tables
+    const neededPropIds = Array.from(
+      new Set(events.map((e) => e.property_id).filter((id): id is string => Boolean(id))),
     );
-    const refLeadIds = Array.from(
-      new Set([
-        ...events.map((e) => e.lead_id).filter((x): x is string => Boolean(x)),
-        ...openTasks.map((t) => t.lead_id).filter((x): x is string => Boolean(x)),
-        ...activitiesRaw.map((a) => a.lead_id).filter((x): x is string => Boolean(x)),
-      ]),
+    const neededLeadIds = Array.from(
+      new Set(
+        [
+          ...events.map((e) => e.lead_id),
+          ...openTasks.map((t) => t.lead_id),
+          ...activitiesRaw.map((a) => a.lead_id),
+        ].filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const neededMemberIds = Array.from(
+      new Set(
+        [...events.map((e) => e.assigned_to), ...openTasks.map((t) => t.assigned_to)].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
     );
 
-    const [props, leads] = await Promise.all([
-      refPropIds.length > 0
+    const [props, leads, assignedMembers] = await Promise.all([
+      neededPropIds.length > 0
         ? query<Pick<Property, "id" | "name">>(
-            `SELECT id, name FROM properties WHERE workspace_id = ? AND id IN (${refPropIds.map(() => "?").join(", ")})`,
-            [wsId, ...refPropIds],
+            `SELECT id, name FROM properties WHERE workspace_id = ? AND id IN (${neededPropIds.map(() => "?").join(", ")})`,
+            [wsId, ...neededPropIds],
           )
         : Promise.resolve([]),
-      refLeadIds.length > 0
+      neededLeadIds.length > 0
         ? query<Pick<Lead, "id" | "name">>(
-            `SELECT id, name FROM leads WHERE workspace_id = ? AND id IN (${refLeadIds.map(() => "?").join(", ")})`,
-            [wsId, ...refLeadIds],
+            `SELECT id, name FROM leads WHERE workspace_id = ? AND id IN (${neededLeadIds.map(() => "?").join(", ")})`,
+            [wsId, ...neededLeadIds],
+          )
+        : Promise.resolve([]),
+      neededMemberIds.length > 0
+        ? query<{ id: string; full_name: string }>(
+            `SELECT id, full_name FROM profiles WHERE workspace_id = ? AND id IN (${neededMemberIds.map(() => "?").join(", ")})`,
+            [wsId, ...neededMemberIds],
           )
         : Promise.resolve([]),
     ]);
     const propMap = new Map(props.map((p) => [p.id, p.name]));
     const leadMap = new Map(leads.map((l) => [l.id, l.name]));
+    const memberMap = new Map(assignedMembers.map((m) => [m.id, m.full_name]));
 
     const todayScheduleVisits = events.map((e) => ({
       id: e.id,
@@ -4152,7 +4530,7 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
       propertyName: (e.property_id && propMap.get(e.property_id)) || e.location || "Property Visit",
       leadId: e.lead_id,
       leadName: (e.lead_id && leadMap.get(e.lead_id)) || "Lead",
-      assignedTo: e.assigned_to || "Assigned",
+      assignedTo: (e.assigned_to && memberMap.get(e.assigned_to)) || "Assigned",
       scheduledAt: e.start_at,
     }));
 
@@ -4167,7 +4545,7 @@ export const getDashboardDataFn = createServerFn({ method: "GET" })
             ? "Property"
             : "Task",
       relatedLabel: (t.lead_id && leadMap.get(t.lead_id)) || t.title,
-      assignedTo: t.assigned_to || "Unassigned",
+      assignedTo: (t.assigned_to && memberMap.get(t.assigned_to)) || "Unassigned",
       dueAt: t.due_at,
     }));
 

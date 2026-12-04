@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -11,6 +11,7 @@ import {
   MoreVertical,
   Calendar,
   UserCheck,
+  Users,
   Search,
   X,
 } from "lucide-react";
@@ -19,7 +20,12 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { EmptyState } from "@/components/common/EmptyState";
 import { DataState } from "@/components/common/DataState";
+import {
+  DisplayRecordsHeader,
+  PaginationFooter,
+} from "@/components/common/DisplayRecordsBar";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -38,10 +44,14 @@ import {
   type Task,
 } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
+import { useBulkSelection } from "@/hooks/use-bulk-selection";
+import { useDisplayPagination } from "@/hooks/use-display-pagination";
 import { formatDate, formatTime, parseDbUtcTimestamp } from "@/lib/format";
 import { getOverdueDays } from "@/lib/date-utils";
 import { TaskDialog } from "@/components/crm/TaskDialog";
 import { AssignTaskDialog } from "@/components/crm/AssignTaskDialog";
+import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/app/tasks")({
@@ -57,22 +67,24 @@ export const Route = createFileRoute("/app/tasks")({
 });
 
 function TasksPage() {
-  const { workspace, user, role, dbRole, can } = useSession();
+  const { workspace, user, role, dbRole, can, isViewingAs } = useSession();
   const canFilterAssignee = can("view.allRecords");
   const queryClient = useQueryClient();
 
   const canAssign =
-    role === "Owner" ||
-    role === "Manager" ||
-    role === "Super Admin" ||
-    dbRole === "owner" ||
-    dbRole === "manager" ||
-    dbRole === "super_admin";
+    !isViewingAs &&
+    (role === "Owner" ||
+      role === "Manager" ||
+      role === "Super Admin" ||
+      dbRole === "owner" ||
+      dbRole === "manager" ||
+      dbRole === "super_admin");
 
   const [titleInput, setTitleInput] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [assigningTask, setAssigningTask] = useState<Task | null>(null);
+  const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
 
   // Live filter states
   const [q, setQ] = useState("");
@@ -81,30 +93,7 @@ function TasksPage() {
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
 
-  const filterTask = (t: Task) => {
-    if (q) {
-      const qLower = q.toLowerCase();
-      const matchTitle = t.title.toLowerCase().includes(qLower);
-      const matchDesc = (t.description || "").toLowerCase().includes(qLower);
-      if (!matchTitle && !matchDesc) return false;
-    }
-    if (priorityFilter !== "all" && t.priority !== priorityFilter) {
-      return false;
-    }
-    if (canFilterAssignee && assignedFilter !== "all") {
-      if (assignedFilter === "unassigned" && t.assigned_to) return false;
-      if (assignedFilter !== "unassigned" && t.assigned_to !== assignedFilter) return false;
-    }
-    if (dateFrom || dateTo) {
-      const targetDate = t.due_at || t.created_at;
-      const ts = parseDbUtcTimestamp(targetDate);
-      if (!ts) return false;
-      const dateStr = ts.toISOString().slice(0, 10);
-      if (dateFrom && dateStr < dateFrom) return false;
-      if (dateTo && dateStr > dateTo) return false;
-    }
-    return true;
-  };
+  const selection = useBulkSelection();
 
   const tasksQuery = useQuery({
     queryKey: qk.tasks(workspace.id),
@@ -115,9 +104,78 @@ function TasksPage() {
   const membersQuery = useQuery({
     queryKey: qk.members(workspace.id),
     queryFn: () => listMembers(workspace.id),
-    enabled: !!workspace.id && canFilterAssignee,
+    enabled: !!workspace.id && (canFilterAssignee || canAssign),
+    staleTime: 5 * 60 * 1000,
   });
-  const memberMap = new Map((membersQuery.data ?? []).map((m) => [m.id, m.full_name]));
+  const memberMap = useMemo(
+    () => new Map((membersQuery.data ?? []).map((m) => [m.id, m.full_name])),
+    [membersQuery.data],
+  );
+
+  // Order tasks deterministically by display group (Overdue -> Today -> Upcoming -> Completed)
+  // before applying the Display Records pagination slice so urgent tasks always show first.
+  const orderedFilteredTasks = useMemo(() => {
+    const taskList = tasksQuery.data ?? [];
+    const filtered = taskList.filter((t) => {
+      if (q) {
+        const qLower = q.toLowerCase();
+        const matchTitle = t.title.toLowerCase().includes(qLower);
+        const matchDesc = (t.description || "").toLowerCase().includes(qLower);
+        if (!matchTitle && !matchDesc) return false;
+      }
+      if (priorityFilter !== "all" && t.priority !== priorityFilter) {
+        return false;
+      }
+      if (canFilterAssignee && assignedFilter !== "all") {
+        if (assignedFilter === "unassigned" && t.assigned_to) return false;
+        if (assignedFilter !== "unassigned" && t.assigned_to !== assignedFilter) return false;
+      }
+      if (dateFrom || dateTo) {
+        const targetDate = t.due_at || t.created_at;
+        const ts = parseDbUtcTimestamp(targetDate);
+        if (!ts) return false;
+        const dateStr = ts.toISOString().slice(0, 10);
+        if (dateFrom && dateStr < dateFrom) return false;
+        if (dateTo && dateStr > dateTo) return false;
+      }
+      return true;
+    });
+
+    const now = new Date();
+    const todayStr = now.toDateString();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const open = filtered.filter((t) => t.status === "Open" || t.status === "In Progress");
+    const overdue = open.filter((t) => t.due_at && new Date(t.due_at) < todayStart);
+    const overdueIds = new Set(overdue.map((t) => t.id));
+    const today = open.filter(
+      (t) =>
+        !overdueIds.has(t.id) &&
+        t.due_at &&
+        new Date(t.due_at).toDateString() === todayStr,
+    );
+    const upcoming = open.filter(
+      (t) =>
+        !overdueIds.has(t.id) &&
+        (!t.due_at ||
+          (new Date(t.due_at).toDateString() !== todayStr &&
+            new Date(t.due_at) >= todayStart)),
+    );
+    const completed = filtered.filter((t) => t.status === "Completed");
+    const other = filtered.filter(
+      (t) => t.status !== "Open" && t.status !== "In Progress" && t.status !== "Completed",
+    );
+    return [...overdue, ...today, ...upcoming, ...completed, ...other];
+  }, [tasksQuery.data, q, priorityFilter, canFilterAssignee, assignedFilter, dateFrom, dateTo]);
+
+  const pagination = useDisplayPagination(orderedFilteredTasks, 10);
+  const visibleTaskIds = useMemo(
+    () => pagination.paginatedItems.map((t) => t.id),
+    [pagination.paginatedItems],
+  );
+  const allFilteredTaskIds = useMemo(
+    () => orderedFilteredTasks.map((t) => t.id),
+    [orderedFilteredTasks],
+  );
 
   const createMutation = useMutation({
     mutationFn: (title: string) =>
@@ -314,14 +372,51 @@ function TasksPage() {
         )}
       </div>
 
+      {canAssign && (
+        <BulkSelectionBar
+          selectedCount={selection.selectedCount}
+          visibleIds={visibleTaskIds}
+          allFilteredIds={allFilteredTaskIds}
+          selectedVisibleCount={selection.countSelectedIn(allFilteredTaskIds)}
+          entitySingular="task"
+          entityPlural="tasks"
+          onSelectAllFiltered={() => selection.selectAll(allFilteredTaskIds)}
+          onClearSelection={() => selection.deselectAll()}
+          onKeepVisibleOnly={() =>
+            selection.replaceSelection(
+              selection.selectedIds.filter((id) => allFilteredTaskIds.includes(id)),
+            )
+          }
+          actions={
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => setBulkAssignOpen(true)}
+            >
+              <Users className="mr-1.5 h-3.5 w-3.5" />
+              Assign / Reassign
+            </Button>
+          }
+        />
+      )}
+
+      <BulkAssignDialog
+        open={bulkAssignOpen}
+        onOpenChange={setBulkAssignOpen}
+        entityType="task"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
+
       <DataState query={tasksQuery} loadingLabel="Loading tasks…">
-        {(taskList) => {
-          const filteredTaskList = taskList.filter(filterTask);
+        {() => {
+          const visibleTaskList = pagination.paginatedItems;
           const now = new Date();
           const todayStr = now.toDateString();
           const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-          const open = filteredTaskList.filter((t) => t.status === "Open" || t.status === "In Progress");
+          const open = visibleTaskList.filter((t) => t.status === "Open" || t.status === "In Progress");
 
           const overdue = open.filter((t) => t.due_at && new Date(t.due_at) < todayStart);
           const overdueIds = new Set(overdue.map((t) => t.id));
@@ -355,15 +450,47 @@ function TasksPage() {
             },
             {
               label: "Completed",
-              items: filteredTaskList.filter((t) => t.status === "Completed"),
+              items: visibleTaskList.filter((t) => t.status === "Completed"),
               isOverdue: false,
             },
           ];
 
+          const allVisibleSelected = selection.isAllSelected(visibleTaskIds);
+          const someVisibleSelected = selection.isIndeterminate(visibleTaskIds);
+
           return (
             <div className="space-y-4">
-              <div className="text-xs text-muted-foreground px-1">
-                Showing <strong className="text-foreground">{filteredTaskList.length}</strong> task{filteredTaskList.length === 1 ? "" : "s"}
+              <div className="rounded-xl border border-border bg-card overflow-hidden">
+                <DisplayRecordsHeader
+                  totalCount={pagination.totalCount}
+                  startItem={pagination.startItem}
+                  endItem={pagination.endItem}
+                  pageSize={pagination.pageSize}
+                  pageSizeOptions={pagination.pageSizeOptions}
+                  onPageSizeChange={pagination.handlePageSizeChange}
+                  entitySingular="task"
+                  entityPlural="tasks"
+                  leftExtra={
+                    canAssign && visibleTaskIds.length > 0 ? (
+                      <label className="flex items-center gap-2 cursor-pointer select-none">
+                        <Checkbox
+                          checked={
+                            allVisibleSelected
+                              ? true
+                              : someVisibleSelected
+                                ? "indeterminate"
+                                : false
+                          }
+                          onCheckedChange={() => selection.toggleAll(visibleTaskIds)}
+                          aria-label="Select all visible tasks"
+                        />
+                        <span className="text-xs font-medium text-foreground">
+                          {allVisibleSelected ? "Deselect page" : "Select page"}
+                        </span>
+                      </label>
+                    ) : null
+                  }
+                />
               </div>
               {groups.map((g) => (
                 <SectionCard
@@ -393,14 +520,25 @@ function TasksPage() {
                         const assignedMemberName = t.assigned_to
                           ? memberMap.get(t.assigned_to) || "Assigned"
                           : "Unassigned";
+                        const checked = selection.isSelected(t.id);
                         return (
                           <li
                             key={t.id}
                             className={
                               "hover:bg-accent/40 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 transition-colors" +
-                              (g.isOverdue ? " border-l-2 border-l-red-500" : "")
+                              (g.isOverdue ? " border-l-2 border-l-red-500" : "") +
+                              (checked ? " bg-primary/5" : "")
                             }
                           >
+                            {canAssign && (
+                              <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                                <Checkbox
+                                  checked={checked}
+                                  onCheckedChange={() => selection.toggleItem(t.id)}
+                                  aria-label={`Select task ${t.title}`}
+                                />
+                              </div>
+                            )}
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-2">
                                 <p
@@ -515,6 +653,16 @@ function TasksPage() {
                   )}
                 </SectionCard>
               ))}
+              <div className="rounded-xl border border-border bg-card overflow-hidden">
+                <PaginationFooter
+                  page={pagination.page}
+                  totalPages={pagination.totalPages}
+                  totalCount={pagination.totalCount}
+                  startItem={pagination.startItem}
+                  endItem={pagination.endItem}
+                  onPageChange={pagination.setPage}
+                />
+              </div>
             </div>
           );
         }}

@@ -1,17 +1,26 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { FileText, Plus, Search, X } from "lucide-react";
+import { FileText, Plus, Search, Users, X } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
 import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { EmptyState } from "@/components/common/EmptyState";
 import { DataState } from "@/components/common/DataState";
+import {
+  DisplayRecordsHeader,
+  PaginationFooter,
+} from "@/components/common/DisplayRecordsBar";
 import { PermissionGate } from "@/components/app/PermissionGate";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { listInvoices, invoiceStatuses, qk, type Invoice } from "@/lib/crm-api";
+import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
+import { listInvoices, listMembers, qk } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
+import { useBulkSelection } from "@/hooks/use-bulk-selection";
+import { useDisplayPagination } from "@/hooks/use-display-pagination";
 import { formatMoney, formatDate, parseDbUtcTimestamp } from "@/lib/format";
 
 export const Route = createFileRoute("/app/finance/invoices/")({
@@ -35,12 +44,16 @@ function InvoicesPage() {
 }
 
 function InvoicesContent() {
-  const { workspace, can } = useSession();
+  const { workspace, can, role, dbRole, isViewingAs } = useSession();
 
   const [q, setQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
+  const [assignedFilter, setAssignedFilter] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+
+  const selection = useBulkSelection();
 
   const invoicesQuery = useQuery({
     queryKey: qk.invoices(workspace.id),
@@ -48,37 +61,71 @@ function InvoicesContent() {
     enabled: !!workspace.id,
   });
 
+  const membersQuery = useQuery({
+    queryKey: qk.members(workspace.id),
+    queryFn: () => listMembers(workspace.id),
+    enabled: !!workspace.id,
+    staleTime: 5 * 60 * 1000,
+  });
+
   const canCreate = can("finance.invoices.create");
+  const canAssignInvoices =
+    !isViewingAs &&
+    dbRole !== "employee" &&
+    role !== "Employee" &&
+    can("finance.invoices.edit");
 
-  const filterInvoice = (inv: Invoice) => {
-    const isOverdue =
-      inv.due_date &&
-      new Date(inv.due_date).getTime() < Date.now() &&
-      inv.status !== "Paid" &&
-      inv.status !== "Cancelled" &&
-      inv.status !== "Draft";
-    const displayStatus = isOverdue ? "Overdue" : inv.status;
+  const filteredInvoices = useMemo(() => {
+    const list = invoicesQuery.data ?? [];
+    return list.filter((inv) => {
+      const isOverdue =
+        inv.due_date &&
+        new Date(inv.due_date).getTime() < Date.now() &&
+        inv.status !== "Paid" &&
+        inv.status !== "Cancelled" &&
+        inv.status !== "Draft";
+      const displayStatus = isOverdue ? "Overdue" : inv.status;
 
-    if (statusFilter !== "All" && displayStatus !== statusFilter) return false;
+      if (statusFilter !== "All" && displayStatus !== statusFilter) return false;
 
-    if (q) {
-      const qLower = q.toLowerCase();
-      const matchesNum = (inv.invoice_number || "").toLowerCase().includes(qLower);
-      const matchesCust = (inv.customer_name || "").toLowerCase().includes(qLower);
-      const matchesAssignee = (inv.assignee_name || "").toLowerCase().includes(qLower);
-      if (!matchesNum && !matchesCust && !matchesAssignee) return false;
-    }
+      if (assignedFilter !== "all") {
+        if (assignedFilter === "unassigned" && inv.assigned_to) return false;
+        if (assignedFilter !== "unassigned" && inv.assigned_to !== assignedFilter) return false;
+      }
 
-    if (dateFrom || dateTo) {
-      const ts = parseDbUtcTimestamp(inv.issue_date || inv.created_at);
-      if (!ts) return false;
-      const dateStr = ts.toISOString().slice(0, 10);
-      if (dateFrom && dateStr < dateFrom) return false;
-      if (dateTo && dateStr > dateTo) return false;
-    }
+      if (q) {
+        const qLower = q.toLowerCase();
+        const matchesNum = (inv.invoice_number || "").toLowerCase().includes(qLower);
+        const matchesCust = (inv.customer_name || "").toLowerCase().includes(qLower);
+        const matchesAssignee = (inv.assignee_name || "").toLowerCase().includes(qLower);
+        if (!matchesNum && !matchesCust && !matchesAssignee) return false;
+      }
 
-    return true;
-  };
+      if (dateFrom || dateTo) {
+        const ts = parseDbUtcTimestamp(inv.issue_date || inv.created_at);
+        if (!ts) return false;
+        const dateStr = ts.toISOString().slice(0, 10);
+        if (dateFrom && dateStr < dateFrom) return false;
+        if (dateTo && dateStr > dateTo) return false;
+      }
+
+      return true;
+    });
+  }, [invoicesQuery.data, statusFilter, assignedFilter, q, dateFrom, dateTo]);
+
+  const pagination = useDisplayPagination(filteredInvoices, 10);
+  const assignableVisibleIds = useMemo(
+    () => pagination.paginatedItems.filter((i) => i.status !== "Cancelled").map((i) => i.id),
+    [pagination.paginatedItems],
+  );
+  const assignableFilteredIds = useMemo(
+    () => filteredInvoices.filter((i) => i.status !== "Cancelled").map((i) => i.id),
+    [filteredInvoices],
+  );
+  const totalFilteredAmount = useMemo(
+    () => filteredInvoices.reduce((sum, inv) => sum + Number(inv.total || 0), 0),
+    [filteredInvoices],
+  );
 
   return (
     <div className="space-y-6">
@@ -116,11 +163,27 @@ function InvoicesContent() {
         >
           <option value="All">All Statuses</option>
           <option value="Draft">Draft</option>
+          <option value="Issued">Issued</option>
           <option value="Sent">Sent</option>
           <option value="Partially Paid">Partially Paid</option>
           <option value="Paid">Paid</option>
           <option value="Overdue">Overdue</option>
           <option value="Cancelled">Cancelled</option>
+        </select>
+
+        {/* Assignee Filter */}
+        <select
+          value={assignedFilter}
+          onChange={(e) => setAssignedFilter(e.target.value)}
+          className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-9"
+        >
+          <option value="all">All Owners</option>
+          <option value="unassigned">Unassigned</option>
+          {(membersQuery.data ?? []).map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.full_name}
+            </option>
+          ))}
         </select>
 
         {/* Date range filter: From */}
@@ -150,12 +213,13 @@ function InvoicesContent() {
         </div>
 
         {/* Reset button */}
-        {(dateFrom || dateTo || statusFilter !== "All" || q) && (
+        {(dateFrom || dateTo || statusFilter !== "All" || assignedFilter !== "all" || q) && (
           <button
             onClick={() => {
               setDateFrom("");
               setDateTo("");
               setStatusFilter("All");
+              setAssignedFilter("all");
               setQ("");
             }}
             className="inline-flex items-center gap-1 rounded-full bg-primary/10 border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
@@ -166,12 +230,47 @@ function InvoicesContent() {
         )}
       </div>
 
+      {canAssignInvoices && (
+        <BulkSelectionBar
+          selectedCount={selection.selectedCount}
+          visibleIds={assignableVisibleIds}
+          allFilteredIds={assignableFilteredIds}
+          selectedVisibleCount={selection.countSelectedIn(assignableFilteredIds)}
+          entitySingular="invoice"
+          entityPlural="invoices"
+          onSelectAllFiltered={() => selection.selectAll(assignableFilteredIds)}
+          onClearSelection={() => selection.deselectAll()}
+          onKeepVisibleOnly={() =>
+            selection.replaceSelection(
+              selection.selectedIds.filter((id) => assignableFilteredIds.includes(id)),
+            )
+          }
+          actions={
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => setBulkAssignOpen(true)}
+            >
+              <Users className="mr-1.5 h-3.5 w-3.5" />
+              Assign / Reassign
+            </Button>
+          }
+        />
+      )}
+
+      <BulkAssignDialog
+        open={bulkAssignOpen}
+        onOpenChange={setBulkAssignOpen}
+        entityType="invoice"
+        selectedIds={selection.selectedIds}
+        extraWarning="Only CRM ownership (Assigned To) is updated; invoice totals, line items, and payments remain untouched. Cancelled invoices are excluded."
+        onSuccess={() => selection.deselectAll()}
+      />
+
       <DataState query={invoicesQuery} loadingLabel="Loading invoices…">
         {(invoices) => {
-          const rows = invoices.filter(filterInvoice);
-          const totalFilteredAmount = rows.reduce((sum, inv) => sum + Number(inv.total || 0), 0);
-
-          if (rows.length === 0) {
+          if (filteredInvoices.length === 0) {
             return (
               <EmptyState
                 icon={FileText}
@@ -192,20 +291,49 @@ function InvoicesContent() {
             );
           }
 
+          const allVisibleSelected = selection.isAllSelected(assignableVisibleIds);
+          const someVisibleSelected = selection.isIndeterminate(assignableVisibleIds);
+
           return (
             <SectionCard bodyClassName="p-0">
-              <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
-                <span className="text-muted-foreground">
-                  Showing <strong className="text-foreground">{rows.length}</strong> invoice{rows.length === 1 ? "" : "s"}
-                </span>
-                <span className="font-medium text-foreground">
-                  Total: <strong className="text-primary font-mono">{formatMoney(totalFilteredAmount, (workspace.currency ?? "INR") as any)}</strong>
-                </span>
-              </div>
+              <DisplayRecordsHeader
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                pageSize={pagination.pageSize}
+                pageSizeOptions={pagination.pageSizeOptions}
+                onPageSizeChange={pagination.handlePageSizeChange}
+                entitySingular="invoice"
+                entityPlural="invoices"
+                rightExtra={
+                  <span className="font-medium text-foreground">
+                    Total:{" "}
+                    <strong className="text-primary font-mono">
+                      {formatMoney(totalFilteredAmount, (workspace.currency ?? "INR") as any)}
+                    </strong>
+                  </span>
+                }
+              />
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
                     <tr className="border-b border-border text-muted-foreground text-xs uppercase tracking-wider">
+                      {canAssignInvoices && (
+                        <th className="w-10 px-4 py-3">
+                          <Checkbox
+                            checked={
+                              allVisibleSelected
+                                ? true
+                                : someVisibleSelected
+                                  ? "indeterminate"
+                                  : false
+                            }
+                            disabled={assignableVisibleIds.length === 0}
+                            onCheckedChange={() => selection.toggleAll(assignableVisibleIds)}
+                            aria-label="Select all assignable invoices on page"
+                          />
+                        </th>
+                      )}
                       <th className="px-4 py-3">Invoice #</th>
                       <th className="px-4 py-3">Customer</th>
                       <th className="px-4 py-3">Issue Date</th>
@@ -216,7 +344,7 @@ function InvoicesContent() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
-                    {rows.map((inv) => {
+                    {pagination.paginatedItems.map((inv) => {
                       const isOverdue =
                         inv.due_date &&
                         new Date(inv.due_date).getTime() < Date.now() &&
@@ -225,12 +353,32 @@ function InvoicesContent() {
                         inv.status !== "Draft";
 
                       const displayStatus = isOverdue ? "Overdue" : inv.status;
+                      const isCancelled = inv.status === "Cancelled";
+                      const checked = selection.isSelected(inv.id);
 
                       return (
                         <tr
                           key={inv.id}
-                          className="hover:bg-muted/40 cursor-pointer transition-colors"
+                          className={
+                            "hover:bg-muted/40 transition-colors " +
+                            (checked ? "bg-primary/5" : "")
+                          }
                         >
+                          {canAssignInvoices && (
+                            <td className="px-4 py-3.5">
+                              <Checkbox
+                                checked={checked}
+                                disabled={isCancelled}
+                                title={
+                                  isCancelled
+                                    ? "Cancelled invoices cannot be reassigned"
+                                    : `Select invoice ${inv.invoice_number}`
+                                }
+                                onCheckedChange={() => selection.toggleItem(inv.id)}
+                                aria-label={`Select invoice ${inv.invoice_number}`}
+                              />
+                            </td>
+                          )}
                           <td className="px-4 py-3.5 font-mono font-medium text-foreground">
                             <Link
                               to="/app/finance/invoices/$invoiceId"
@@ -284,6 +432,14 @@ function InvoicesContent() {
                   </tbody>
                 </table>
               </div>
+              <PaginationFooter
+                page={pagination.page}
+                totalPages={pagination.totalPages}
+                totalCount={pagination.totalCount}
+                startItem={pagination.startItem}
+                endItem={pagination.endItem}
+                onPageChange={pagination.setPage}
+              />
             </SectionCard>
           );
         }}

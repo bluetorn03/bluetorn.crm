@@ -3,10 +3,13 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   Bell,
+  Building2,
   CheckCheck,
+  FileText,
   Sparkles,
   UserCheck,
   UserPlus,
+  Users,
   CheckSquare,
   Clock,
   Loader2,
@@ -106,10 +109,30 @@ export function NotificationBell() {
     }
     setOpen(false);
 
-    if (n.entity_type === "lead" && n.entity_id) {
-      navigate({ to: "/app/leads/$leadId", params: { leadId: n.entity_id } });
-    } else if (n.entity_type === "customer" && n.entity_id) {
-      navigate({ to: "/app/customers/$customerId", params: { customerId: n.entity_id } });
+    if (n.entity_type === "lead") {
+      if (n.entity_id) {
+        navigate({ to: "/app/leads/$leadId", params: { leadId: n.entity_id } });
+      } else {
+        navigate({ to: "/app/leads" });
+      }
+    } else if (n.entity_type === "customer") {
+      if (n.entity_id) {
+        navigate({ to: "/app/customers/$customerId", params: { customerId: n.entity_id } });
+      } else {
+        navigate({ to: "/app/customers" });
+      }
+    } else if (n.entity_type === "property") {
+      if (n.entity_id) {
+        navigate({ to: "/app/properties/$propertyId", params: { propertyId: n.entity_id } });
+      } else {
+        navigate({ to: "/app/properties" });
+      }
+    } else if (n.entity_type === "invoice") {
+      if (n.entity_id) {
+        navigate({ to: "/app/finance/invoices/$invoiceId", params: { invoiceId: n.entity_id } });
+      } else {
+        navigate({ to: "/app/finance/invoices" });
+      }
     } else if (n.entity_type === "task") {
       navigate({ to: "/app/tasks" });
     } else if (n.entity_type === "calendar_event") {
@@ -126,6 +149,12 @@ export function NotificationBell() {
     switch (type) {
       case "lead_assigned":
         return <UserPlus className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />;
+      case "customer_assigned":
+        return <Users className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />;
+      case "property_assigned":
+        return <Building2 className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0" />;
+      case "invoice_assigned":
+        return <FileText className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />;
       case "lead_created":
         return <Sparkles className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />;
       case "lead_converted":
