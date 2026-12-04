@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Building2, CheckSquare, CreditCard, FileText, Plus, Users, UserRound } from "lucide-react";
@@ -24,11 +24,22 @@ export function CommandPalette({
   const navigate = useNavigate();
   const { workspace } = useSession();
   const [q, setQ] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
+
+  useEffect(() => {
+    const trimmed = q.trim();
+    if (trimmed.length < 2) {
+      setDebouncedQ("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedQ(trimmed), 300);
+    return () => clearTimeout(timer);
+  }, [q]);
 
   const searchQuery = useQuery({
-    queryKey: qk.search(workspace.id, q),
-    queryFn: () => searchCrm(workspace.id, q),
-    enabled: !!workspace.id && open,
+    queryKey: qk.search(workspace.id, debouncedQ),
+    queryFn: () => searchCrm(workspace.id, debouncedQ),
+    enabled: !!workspace.id && open && debouncedQ.length >= 2,
   });
 
   const res = searchQuery.data ?? {
@@ -61,7 +72,7 @@ export function CommandPalette({
         onValueChange={setQ}
       />
       <CommandList>
-        {!hasResults && q.trim().length > 0 && (
+        {!hasResults && !searchQuery.isFetching && debouncedQ.length >= 2 && (
           <CommandEmpty>
             <div className="py-6 text-center">
               <p className="text-sm font-medium">No results found</p>

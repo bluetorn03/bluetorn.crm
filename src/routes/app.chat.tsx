@@ -151,7 +151,7 @@ export function TeamChatPage() {
   // Add Member to existing group Form State
   const [selectedNewMemberIds, setSelectedNewMemberIds] = useState<string[]>([]);
 
-  // 1. Fetch conversations list (10s active poll, paused when tab is hidden)
+  // 1. Fetch conversations list (20s active poll, paused when tab is hidden)
   const {
     data: conversations = [],
     isLoading: convsLoading,
@@ -159,11 +159,12 @@ export function TeamChatPage() {
   } = useQuery({
     queryKey: qk.chatConversations(),
     queryFn: () => listChatConversations(),
-    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 15000),
+    staleTime: 10 * 1000,
+    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 20000),
     refetchOnWindowFocus: true,
   });
 
-  // 2. Fetch active conversation messages (5s active poll, paused when tab is hidden)
+  // 2. Fetch active conversation messages (15s active poll, paused when tab is hidden)
   const {
     data: activeChatData,
     isLoading: messagesLoading,
@@ -172,7 +173,8 @@ export function TeamChatPage() {
     queryKey: qk.chatMessages(activeConvId ?? ""),
     queryFn: () => getChatMessages(activeConvId!),
     enabled: Boolean(activeConvId),
-    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 10000),
+    staleTime: 5 * 1000,
+    refetchInterval: () => (typeof document !== "undefined" && document.hidden ? false : 15000),
     refetchOnWindowFocus: true,
   });
 
@@ -205,13 +207,25 @@ export function TeamChatPage() {
     }
   }, [activeChatData?.messages?.length, activeConvId]);
 
-  // Mark conversation read when viewing
+  // Refresh unread counters when getChatMessages marks unread messages read,
+  // or when opening a conversation that has unreads while still cached locally.
   useEffect(() => {
-    if (activeConvId) {
-      markConversationRead(activeConvId).catch(() => {});
+    if (!activeConvId) return;
+    if (activeChatData?.unreadCleared) {
       queryClient.invalidateQueries({ queryKey: qk.chatUnreadCount() });
+      queryClient.invalidateQueries({ queryKey: qk.chatConversations() });
+      return;
     }
-  }, [activeConvId, queryClient]);
+    const activeConv = conversations.find((c) => c.id === activeConvId);
+    if (activeConv && activeConv.unreadCount > 0) {
+      markConversationRead(activeConvId)
+        .then(() => {
+          queryClient.invalidateQueries({ queryKey: qk.chatUnreadCount() });
+          queryClient.invalidateQueries({ queryKey: qk.chatConversations() });
+        })
+        .catch(() => {});
+    }
+  }, [activeConvId, activeChatData?.unreadCleared, conversations, queryClient]);
 
   // Send message mutation
   const sendMutation = useMutation({

@@ -5,6 +5,13 @@ import path from "node:path";
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
 import { validateSessionSecretConfig } from "./lib/auth-server";
+import {
+  checkRateLimit,
+  extractClientIp,
+  isAuthorizedCronRequest,
+  isScannerProbePath,
+  shouldAllowCronRun,
+} from "./lib/server-guard";
 
 // Auto-load .env file if present in working directory or parent
 try {
@@ -131,13 +138,19 @@ async function serveUploadedFile(pathname: string): Promise<Response | null> {
   const filePath = path.join(uploadDir, workspaceId, filename);
 
   try {
-    const fs = await import("node:fs/promises");
-    const data = await fs.readFile(filePath);
-    return new Response(data, {
+    const fsPromises = await import("node:fs/promises");
+    const stat = await fsPromises.stat(filePath);
+    if (!stat.isFile()) {
+      return new Response("Not found", { status: 404 });
+    }
+    const { Readable } = await import("node:stream");
+    const stream = fs.createReadStream(filePath);
+    const webStream = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+    return new Response(webStream, {
       headers: {
         "content-type": mime,
         "cache-control": "public, max-age=31536000, immutable",
-        "content-length": String(data.length),
+        "content-length": String(stat.size),
       },
     });
   } catch {
@@ -153,7 +166,7 @@ function ensureChatCleanupJob(): void {
   if (_cleanupIntervalStarted) return;
   _cleanupIntervalStarted = true;
 
-  // Run initial cleanup after 15 seconds, then every 30 minutes
+  // Delay initial cleanup after boot so Passenger cold starts serve user requests first
   const initTimer = setTimeout(async () => {
     try {
       const { cleanupExpiredChatMessages } = await import("./lib/chat-cleanup");
@@ -161,7 +174,7 @@ function ensureChatCleanupJob(): void {
     } catch (err) {
       console.error("[Server Chat Cleanup] Initial run error:", err);
     }
-  }, 15000);
+  }, 60000);
   if (initTimer && typeof initTimer.unref === "function") initTimer.unref();
 
   const intervalTimer = setInterval(
@@ -196,8 +209,31 @@ export default {
       if (uploadResponse) return uploadResponse;
     }
 
+    // Fast-reject WordPress / PHP / dotfile scanner probes before loading TanStack Start SSR
+    if (isScannerProbePath(url.pathname)) {
+      return new Response("Not found", {
+        status: 404,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "public, max-age=3600",
+        },
+      });
+    }
+
     // Cron endpoint for Hostinger / external webhook triggers
     if (url.pathname === "/api/cron/cleanup-chat") {
+      if (!isAuthorizedCronRequest(request)) {
+        return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (!shouldAllowCronRun()) {
+        return new Response(JSON.stringify({ success: true, skipped: true, reason: "cooldown" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
       try {
         const { cleanupExpiredChatMessages } = await import("./lib/chat-cleanup");
         const result = await cleanupExpiredChatMessages();
@@ -209,6 +245,26 @@ export default {
         return new Response(JSON.stringify({ success: false, error: err.message }), {
           status: 500,
           headers: { "content-type": "application/json" },
+        });
+      }
+    }
+
+    // Soft-limit abusive anonymous SSR floods without touching authenticated CRM or asset traffic
+    const cookieHeader = request.headers.get("cookie") ?? "";
+    const isAuthenticatedCookie = cookieHeader.includes("bt_session=");
+    const isStaticAsset =
+      url.pathname === "/favicon.png" ||
+      url.pathname === "/robots.txt" ||
+      url.pathname.startsWith("/assets/");
+    if (!isAuthenticatedCookie && !isStaticAsset && !url.pathname.startsWith("/_server")) {
+      const ip = extractClientIp(request.headers);
+      if (!checkRateLimit(`ssr:${ip}`, 120, 60_000)) {
+        return new Response("Too many requests", {
+          status: 429,
+          headers: {
+            "content-type": "text/plain; charset=utf-8",
+            "retry-after": "60",
+          },
         });
       }
     }

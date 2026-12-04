@@ -25,18 +25,7 @@ import { AiInsightCard } from "@/components/common/AiInsightCard";
 import { EmptyState } from "@/components/common/EmptyState";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  getCustomer,
-  listInvoices,
-  listLeads,
-  listLeadActivity,
-  listMembers,
-  listPayments,
-  listProperties,
-  listTasks,
-  updateCustomer,
-  qk,
-} from "@/lib/crm-api";
+import { getCustomerDetail, updateCustomer, qk } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
 import { formatDate, formatDateTime, formatMoney, initials, type CurrencyCode } from "@/lib/format";
 import { EditCustomerDialog } from "@/components/crm/EditCustomerDialog";
@@ -79,57 +68,21 @@ function CustomerDetailPage() {
   const [assignOpen, setAssignOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
-  const customerQuery = useQuery({
-    queryKey: qk.customer(customerId),
-    queryFn: () => getCustomer(customerId),
+  const detailQuery = useQuery({
+    queryKey: qk.customerDetail(customerId),
+    queryFn: () => getCustomerDetail(customerId),
     enabled: !!customerId,
   });
 
-  const customer = customerQuery.data;
-
-  const membersQuery = useQuery({
-    queryKey: qk.members(workspace.id),
-    queryFn: () => listMembers(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const invoicesQuery = useQuery({
-    queryKey: qk.invoices(workspace.id),
-    queryFn: () => listInvoices(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const paymentsQuery = useQuery({
-    queryKey: qk.payments(workspace.id),
-    queryFn: () => listPayments(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const leadsQuery = useQuery({
-    queryKey: qk.leads(workspace.id),
-    queryFn: () => listLeads(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const propertiesQuery = useQuery({
-    queryKey: qk.properties(workspace.id),
-    queryFn: () => listProperties(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const tasksQuery = useQuery({
-    queryKey: qk.tasks(workspace.id),
-    queryFn: () => listTasks(workspace.id),
-    enabled: !!workspace.id,
-  });
-
-  const allLeads = leadsQuery.data || [];
-  const allInvoices = invoicesQuery.data || [];
-  const allPayments = paymentsQuery.data || [];
-  const allTasks = tasksQuery.data || [];
-  const allProperties = propertiesQuery.data || [];
-
-  const custLeads = allLeads.filter((l) => l.customer_id === customerId);
+  const detail = detailQuery.data;
+  const customer = detail?.customer;
+  const membersList = detail?.members ?? [];
+  const custLeads = detail?.leads ?? [];
+  const custInvoices = detail?.invoices ?? [];
+  const custPayments = detail?.payments ?? [];
+  const custTasks = detail?.tasks ?? [];
+  const custProperties = detail?.properties ?? [];
+  const leadActivities = detail?.activities ?? [];
 
   const archiveMutation = useMutation({
     mutationFn: () =>
@@ -146,19 +99,7 @@ function CustomerDetailPage() {
     },
   });
 
-  const leadActivitiesQuery = useQuery({
-    queryKey: ["customer-lead-activities", customerId, custLeads.map((l) => l.id).join(",")],
-    queryFn: async () => {
-      if (custLeads.length === 0) return [];
-      const results = await Promise.all(
-        custLeads.map((l) => listLeadActivity(l.id).catch(() => [])),
-      );
-      return results.flat();
-    },
-    enabled: !!customer && custLeads.length > 0,
-  });
-
-  if (customerQuery.isLoading) {
+  if (detailQuery.isLoading) {
     return (
       <div className="p-8 text-center text-sm text-muted-foreground">Loading customer details…</div>
     );
@@ -178,21 +119,6 @@ function CustomerDetailPage() {
       />
     );
   }
-
-  const custInvoices = allInvoices.filter((i) => i.customer_id === customer.id);
-  const custPayments = allPayments.filter(
-    (p) => p.customer_id === customer.id || custInvoices.some((i) => i.id === p.invoice_id),
-  );
-  const custTasks = allTasks.filter(
-    (t) =>
-      t.customer_id === customer.id || (t.lead_id && custLeads.some((l) => l.id === t.lead_id)),
-  );
-
-  const linkedPropertyIds = new Set([
-    ...custLeads.map((l) => l.property_id).filter(Boolean),
-    ...custInvoices.map((i) => i.property_id).filter(Boolean),
-  ]);
-  const custProperties = allProperties.filter((p) => linkedPropertyIds.has(p.id));
 
   const totalReceivedPayments = custPayments
     .filter((p) => p.status === "Received")
@@ -215,7 +141,7 @@ function CustomerDetailPage() {
       description: `Source: ${l.source} · Status: ${l.status} · Budget: ${l.budget ? formatMoney(l.budget, (l.currency || "INR") as any) : "N/A"}`,
       kind: "lead" as const,
     })),
-    ...(leadActivitiesQuery.data || []).map((a) => ({
+    ...leadActivities.map((a) => ({
       id: `act-${a.id}`,
       at: a.created_at,
       title: `Activity: ${a.type} (${a.actor_label || "User"})`,
@@ -247,7 +173,7 @@ function CustomerDetailPage() {
     }
   }
 
-  const assignedEmployee = membersQuery.data?.find((m) => m.id === customer.assigned_to);
+  const assignedEmployee = membersList.find((m) => m.id === customer.assigned_to);
 
   return (
     <div className="space-y-5">

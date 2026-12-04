@@ -101,6 +101,28 @@ export async function getWorkspaceRetentionDays(workspaceId: string): Promise<nu
 
 /* -------------------------------- queries --------------------------------- */
 
+function pickLatestByConversation<T extends { conversation_id: string }>(rows: T[]): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const row of rows) {
+    if (!map.has(row.conversation_id)) {
+      map.set(row.conversation_id, row);
+    }
+  }
+  return map;
+}
+
+function toUtcMs(val: string | Date | null | undefined): number {
+  if (!val) return 0;
+  if (val instanceof Date) return val.getTime();
+  // MySQL DATETIME strings arrive as UTC ("YYYY-MM-DD HH:MM:SS"); append Z if tz omitted
+  const s = String(val).trim();
+  const normalized = s.includes("T") || s.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(s)
+    ? s
+    : `${s.replace(" ", "T")}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
 /**
  * List all conversations (Direct + Active Groups) for the authenticated user in their current workspace.
  * Orders by COALESCE(last_message_at, updated_at) DESC.
@@ -113,49 +135,69 @@ export async function listChatConversationsCore(
     throw new Error("Unauthorized: No active workspace associated with session.");
   }
 
-  // 1. Fetch direct conversations where user is participant
-  const directConvs = await query<ChatConversation>(
-    `SELECT id, workspace_id, type, title, description, owner_id, status, user1_id, user2_id, last_message_at, created_at, updated_at
-     FROM chat_conversations
-     WHERE workspace_id = ? AND (type = 'direct' OR type IS NULL) AND (user1_id = ? OR user2_id = ?)
-     ORDER BY COALESCE(last_message_at, updated_at) DESC`,
-    [workspaceId, userId, userId],
-  );
+  // 1 & 2. Fetch direct and active group conversations in parallel
+  const [directConvs, groupConvs] = await Promise.all([
+    query<ChatConversation>(
+      `SELECT id, workspace_id, type, title, description, owner_id, status, user1_id, user2_id, last_message_at, created_at, updated_at
+       FROM chat_conversations
+       WHERE workspace_id = ? AND (type = 'direct' OR type IS NULL) AND (user1_id = ? OR user2_id = ?)
+       ORDER BY COALESCE(last_message_at, updated_at) DESC`,
+      [workspaceId, userId, userId],
+    ),
+    query<ChatConversation & { member_joined_at: string; member_last_read_at: string | null }>(
+      `SELECT c.id, c.workspace_id, c.type, c.title, c.description, c.owner_id, c.status,
+              c.last_message_at, c.created_at, c.updated_at,
+              cm.joined_at as member_joined_at, cm.last_read_at as member_last_read_at
+       FROM chat_conversations c
+       JOIN chat_conversation_members cm ON c.id = cm.conversation_id AND cm.user_id = ? AND cm.status = 'active'
+       WHERE c.workspace_id = ? AND c.type = 'group' AND c.status = 'active'
+       ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC`,
+      [userId, workspaceId],
+    ),
+  ]);
 
-  // 2. Fetch active group conversations where user is an active member
-  const groupConvs = await query<
-    ChatConversation & { member_joined_at: string; member_last_read_at: string | null }
-  >(
-    `SELECT c.id, c.workspace_id, c.type, c.title, c.description, c.owner_id, c.status,
-            c.last_message_at, c.created_at, c.updated_at,
-            cm.joined_at as member_joined_at, cm.last_read_at as member_last_read_at
-     FROM chat_conversations c
-     JOIN chat_conversation_members cm ON c.id = cm.conversation_id AND cm.user_id = ? AND cm.status = 'active'
-     WHERE c.workspace_id = ? AND c.type = 'group' AND c.status = 'active'
-     ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC`,
-    [userId, workspaceId],
-  );
-
-  // 3. Process direct conversations
+  // 3. Batch-process direct conversations (no per-conversation N+1 queries)
   let directSummaries: ChatConversationSummary[] = [];
   if (directConvs.length > 0) {
+    const directIds = directConvs.map((c) => c.id);
+    const directPh = directIds.map(() => "?").join(", ");
     const otherUserIds = Array.from(
       new Set(
         directConvs.map((c) => (c.user1_id === userId ? c.user2_id : c.user1_id)).filter(Boolean),
       ),
     ) as string[];
+    const userPh = otherUserIds.map(() => "?").join(", ");
 
-    const placeholders = otherUserIds.map(() => "?").join(", ");
-    const profiles =
+    const [profiles, lastMsgsRaw, unreadRows] = await Promise.all([
       otherUserIds.length > 0
-        ? await query<Profile & { role: string | null }>(
+        ? query<Profile & { role: string | null }>(
             `SELECT p.id, p.user_code, p.full_name, p.job_title, p.avatar_url, p.is_active, r.role
-           FROM profiles p
-           LEFT JOIN user_roles r ON p.id = r.user_id AND (r.workspace_id = ? OR r.workspace_id IS NULL)
-           WHERE p.id IN (${placeholders})`,
+             FROM profiles p
+             LEFT JOIN user_roles r ON p.id = r.user_id AND (r.workspace_id = ? OR r.workspace_id IS NULL)
+             WHERE p.id IN (${userPh})`,
             [workspaceId, ...otherUserIds],
           )
-        : [];
+        : Promise.resolve([]),
+      query<ChatMessage>(
+        `SELECT m.conversation_id, m.id, m.body, m.sender_id, m.created_at, m.is_read
+         FROM chat_messages m
+         INNER JOIN (
+           SELECT conversation_id, MAX(created_at) AS max_at
+           FROM chat_messages
+           WHERE conversation_id IN (${directPh}) AND workspace_id = ? AND expires_at > UTC_TIMESTAMP()
+           GROUP BY conversation_id
+         ) latest ON m.conversation_id = latest.conversation_id AND m.created_at = latest.max_at
+         WHERE m.workspace_id = ? AND m.expires_at > UTC_TIMESTAMP()`,
+        [...directIds, workspaceId, workspaceId],
+      ),
+      query<{ conversation_id: string; unread_count: number }>(
+        `SELECT conversation_id, COUNT(*) as unread_count
+         FROM chat_messages
+         WHERE conversation_id IN (${directPh}) AND workspace_id = ? AND receiver_id = ? AND is_read = 0 AND expires_at > UTC_TIMESTAMP()
+         GROUP BY conversation_id`,
+        [...directIds, workspaceId, userId],
+      ),
+    ]);
 
     const profileMap = new Map<string, ChatParticipant>(
       profiles.map((p) => [
@@ -171,96 +213,99 @@ export async function listChatConversationsCore(
         },
       ]),
     );
+    const directLastMsgMap = pickLatestByConversation(lastMsgsRaw);
+    const directUnreadMap = new Map(unreadRows.map((r) => [r.conversation_id, Number(r.unread_count)]));
 
-    directSummaries = await Promise.all(
-      directConvs.map(async (conv) => {
-        const otherId = (conv.user1_id === userId ? conv.user2_id : conv.user1_id) ?? "";
-        const participant = profileMap.get(otherId) ?? {
-          id: otherId,
-          user_code: "unknown",
-          full_name: "Team Member",
-          job_title: null,
-          avatar_url: null,
-          is_active: false,
-          role: null,
-        };
+    directSummaries = directConvs.map((conv) => {
+      const otherId = (conv.user1_id === userId ? conv.user2_id : conv.user1_id) ?? "";
+      const participant = profileMap.get(otherId) ?? {
+        id: otherId,
+        user_code: "unknown",
+        full_name: "Team Member",
+        job_title: null,
+        avatar_url: null,
+        is_active: false,
+        role: null,
+      };
+      const lastMsg = directLastMsgMap.get(conv.id);
 
-        const lastMsg = await queryOne<ChatMessage>(
-          `SELECT id, body, sender_id, created_at, is_read
-           FROM chat_messages
-           WHERE conversation_id = ? AND workspace_id = ? AND expires_at > UTC_TIMESTAMP()
-           ORDER BY created_at DESC
-           LIMIT 1`,
-          [conv.id, workspaceId],
-        );
-
-        const unreadRow = await queryOne<{ unread_count: number }>(
-          `SELECT COUNT(*) as unread_count
-           FROM chat_messages
-           WHERE conversation_id = ? AND workspace_id = ? AND receiver_id = ? AND is_read = 0 AND expires_at > UTC_TIMESTAMP()`,
-          [conv.id, workspaceId, userId],
-        );
-
-        return {
-          id: conv.id,
-          workspace_id: conv.workspace_id,
-          type: "direct",
-          title: participant.full_name,
-          participant,
-          lastMessage: lastMsg
-            ? {
-                id: lastMsg.id,
-                body: lastMsg.body,
-                sender_id: lastMsg.sender_id,
-                created_at: lastMsg.created_at,
-                is_read: Boolean(lastMsg.is_read),
-              }
-            : null,
-          unreadCount: Number(unreadRow?.unread_count ?? 0),
-          updated_at: conv.updated_at,
-        };
-      }),
-    );
+      return {
+        id: conv.id,
+        workspace_id: conv.workspace_id,
+        type: "direct",
+        title: participant.full_name,
+        participant,
+        lastMessage: lastMsg
+          ? {
+              id: lastMsg.id,
+              body: lastMsg.body,
+              sender_id: lastMsg.sender_id,
+              created_at: lastMsg.created_at,
+              is_read: Boolean(lastMsg.is_read),
+            }
+          : null,
+        unreadCount: directUnreadMap.get(conv.id) ?? 0,
+        updated_at: conv.updated_at,
+      };
+    });
   }
 
-  // 4. Process group conversations
-  const groupSummaries: ChatConversationSummary[] = await Promise.all(
-    groupConvs.map(async (conv) => {
-      // Member count
-      const countRow = await queryOne<{ count: number }>(
-        `SELECT COUNT(*) as count FROM chat_conversation_members WHERE conversation_id = ? AND status = 'active'`,
-        [conv.id],
-      );
+  // 4. Batch-process group conversations (no per-group N+1 queries)
+  let groupSummaries: ChatConversationSummary[] = [];
+  if (groupConvs.length > 0) {
+    const groupIds = groupConvs.map((c) => c.id);
+    const groupPh = groupIds.map(() => "?").join(", ");
 
-      // Last message (only visible if sent at or after user joined)
-      const lastMsg = await queryOne<ChatMessage & { sender_name: string | null }>(
-        `SELECT m.id, m.body, m.sender_id, m.created_at, m.is_read, p.full_name as sender_name
+    const [memberCounts, groupLastMsgsRaw, groupUnreadRows] = await Promise.all([
+      query<{ conversation_id: string; count: number }>(
+        `SELECT conversation_id, COUNT(*) as count
+         FROM chat_conversation_members
+         WHERE conversation_id IN (${groupPh}) AND status = 'active'
+         GROUP BY conversation_id`,
+        groupIds,
+      ),
+      query<ChatMessage & { sender_name: string | null }>(
+        `SELECT m.conversation_id, m.id, m.body, m.sender_id, m.created_at, m.is_read, p.full_name as sender_name
          FROM chat_messages m
+         INNER JOIN (
+           SELECT m2.conversation_id, MAX(m2.created_at) AS max_at
+           FROM chat_messages m2
+           JOIN chat_conversation_members cm2
+             ON cm2.conversation_id = m2.conversation_id AND cm2.user_id = ? AND cm2.status = 'active'
+           WHERE m2.conversation_id IN (${groupPh})
+             AND m2.workspace_id = ?
+             AND m2.expires_at > UTC_TIMESTAMP()
+             AND m2.created_at >= cm2.joined_at
+           GROUP BY m2.conversation_id
+         ) latest ON m.conversation_id = latest.conversation_id AND m.created_at = latest.max_at
          LEFT JOIN profiles p ON m.sender_id = p.id
-         WHERE m.conversation_id = ? AND m.workspace_id = ? AND m.expires_at > UTC_TIMESTAMP() AND m.created_at >= ?
-         ORDER BY m.created_at DESC
-         LIMIT 1`,
-        [conv.id, workspaceId, conv.member_joined_at],
-      );
+         WHERE m.workspace_id = ? AND m.expires_at > UTC_TIMESTAMP()`,
+        [userId, ...groupIds, workspaceId, workspaceId],
+      ),
+      query<{ conversation_id: string; unread_count: number }>(
+        `SELECT m.conversation_id, COUNT(*) as unread_count
+         FROM chat_messages m
+         JOIN chat_conversation_members cm
+           ON cm.conversation_id = m.conversation_id AND cm.user_id = ? AND cm.status = 'active'
+         WHERE m.conversation_id IN (${groupPh})
+           AND m.workspace_id = ?
+           AND m.sender_id != ?
+           AND m.created_at >= cm.joined_at
+           AND m.created_at > COALESCE(cm.last_read_at, cm.joined_at)
+           AND m.expires_at > UTC_TIMESTAMP()
+         GROUP BY m.conversation_id`,
+        [userId, ...groupIds, workspaceId, userId],
+      ),
+    ]);
 
-      // Unread count: messages sent by others after member's last read timestamp and after member joined
-      const unreadRow = await queryOne<{ unread_count: number }>(
-        `SELECT COUNT(*) as unread_count
-         FROM chat_messages
-         WHERE conversation_id = ? AND workspace_id = ? AND sender_id != ?
-           AND created_at >= ?
-           AND created_at > COALESCE(?, ?)
-           AND expires_at > UTC_TIMESTAMP()`,
-        [
-          conv.id,
-          workspaceId,
-          userId,
-          conv.member_joined_at,
-          conv.member_last_read_at,
-          conv.member_joined_at,
-        ],
-      );
+    const memberCountMap = new Map(memberCounts.map((r) => [r.conversation_id, Number(r.count)]));
+    const groupLastMsgMap = pickLatestByConversation(groupLastMsgsRaw);
+    const groupUnreadMap = new Map(
+      groupUnreadRows.map((r) => [r.conversation_id, Number(r.unread_count)]),
+    );
 
+    groupSummaries = groupConvs.map((conv) => {
+      const lastMsg = groupLastMsgMap.get(conv.id);
       return {
         id: conv.id,
         workspace_id: conv.workspace_id,
@@ -269,7 +314,7 @@ export async function listChatConversationsCore(
         description: conv.description,
         owner_id: conv.owner_id,
         status: (conv.status as any) ?? "active",
-        memberCount: Number(countRow?.count ?? 0),
+        memberCount: memberCountMap.get(conv.id) ?? 0,
         participant: null,
         lastMessage: lastMsg
           ? {
@@ -281,11 +326,11 @@ export async function listChatConversationsCore(
               is_read: true,
             }
           : null,
-        unreadCount: Number(unreadRow?.unread_count ?? 0),
+        unreadCount: groupUnreadMap.get(conv.id) ?? 0,
         updated_at: conv.updated_at,
       };
-    }),
-  );
+    });
+  }
 
   // Combine and sort by updated_at / last_message_at DESC
   const all = [...directSummaries, ...groupSummaries];
@@ -316,6 +361,7 @@ export async function getChatMessagesCore(
   retentionDays: number;
   memberCount?: number;
   isOwner?: boolean;
+  unreadCleared?: boolean;
 }> {
   const { userId, workspaceId, role } = context;
   if (!workspaceId) {
@@ -346,7 +392,6 @@ export async function getChatMessagesCore(
 
   // 3. Authorization & message fetching based on conversation type
   if (isGroup) {
-    // Check user is active member in chat_conversation_members
     const member = await queryOne<ChatConversationMember>(
       "SELECT * FROM chat_conversation_members WHERE conversation_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
       [data.conversationId, userId],
@@ -359,35 +404,41 @@ export async function getChatMessagesCore(
       throw new Error("FORBIDDEN: You are not an active member of this group.");
     }
 
-    // Mark group messages read by updating member's last_read_at
-    await execute(
-      "UPDATE chat_conversation_members SET last_read_at = UTC_TIMESTAMP() WHERE conversation_id = ? AND user_id = ?",
-      [data.conversationId, userId],
-    );
-
-    // Fetch messages from joined_at timestamp onward
     type RawGroupMessageRow = Omit<ChatMessage, "sender_is_active"> & {
       sender_name?: string | null | undefined;
       sender_code?: string | null | undefined;
       sender_avatar?: string | null | undefined;
       sender_is_active?: number | boolean | null | undefined;
     };
-    const messages = await query<RawGroupMessageRow>(
-      `SELECT m.id, m.workspace_id, m.conversation_id, m.sender_id, m.receiver_id, m.body,
-              m.is_read, m.read_at, m.created_at, m.expires_at,
-              p.full_name as sender_name, p.user_code as sender_code, p.avatar_url as sender_avatar, p.is_active as sender_is_active
-       FROM chat_messages m
-       LEFT JOIN profiles p ON m.sender_id = p.id
-       WHERE m.conversation_id = ? AND m.workspace_id = ? AND m.expires_at > UTC_TIMESTAMP() AND m.created_at >= ?
-       ORDER BY m.created_at ASC`,
-      [data.conversationId, workspaceId, member.joined_at],
-    );
 
-    // Get active member count
-    const countRow = await queryOne<{ count: number }>(
-      "SELECT COUNT(*) as count FROM chat_conversation_members WHERE conversation_id = ? AND status = 'active'",
-      [data.conversationId],
+    const [messages, countRow] = await Promise.all([
+      query<RawGroupMessageRow>(
+        `SELECT m.id, m.workspace_id, m.conversation_id, m.sender_id, m.receiver_id, m.body,
+                m.is_read, m.read_at, m.created_at, m.expires_at,
+                p.full_name as sender_name, p.user_code as sender_code, p.avatar_url as sender_avatar, p.is_active as sender_is_active
+         FROM chat_messages m
+         LEFT JOIN profiles p ON m.sender_id = p.id
+         WHERE m.conversation_id = ? AND m.workspace_id = ? AND m.expires_at > UTC_TIMESTAMP() AND m.created_at >= ?
+         ORDER BY m.created_at ASC`,
+        [data.conversationId, workspaceId, member.joined_at],
+      ),
+      queryOne<{ count: number }>(
+        "SELECT COUNT(*) as count FROM chat_conversation_members WHERE conversation_id = ? AND status = 'active'",
+        [data.conversationId],
+      ),
+    ]);
+
+    // Only write last_read_at when newer messages from others actually exist
+    const lastReadMs = toUtcMs(member.last_read_at ?? member.joined_at);
+    const hasUnread = messages.some(
+      (m) => m.sender_id !== userId && toUtcMs(m.created_at) > lastReadMs,
     );
+    if (hasUnread) {
+      await execute(
+        "UPDATE chat_conversation_members SET last_read_at = UTC_TIMESTAMP() WHERE conversation_id = ? AND user_id = ?",
+        [data.conversationId, userId],
+      );
+    }
 
     return {
       conversation: conv,
@@ -399,6 +450,7 @@ export async function getChatMessagesCore(
       retentionDays,
       memberCount: Number(countRow?.count ?? 0),
       isOwner: conv.owner_id === userId || role === "owner",
+      unreadCleared: hasUnread,
     };
   } else {
     // Direct chat
@@ -409,32 +461,39 @@ export async function getChatMessagesCore(
       throw new Error("FORBIDDEN: You are not a participant in this conversation.");
     }
 
-    // Mark unread messages directed to current user as read
-    await execute(
-      `UPDATE chat_messages
-       SET is_read = 1, read_at = UTC_TIMESTAMP()
-       WHERE conversation_id = ? AND receiver_id = ? AND is_read = 0 AND expires_at > UTC_TIMESTAMP()`,
-      [data.conversationId, userId],
-    );
-
-    // Fetch messages
-    const messages = await query<ChatMessage>(
-      `SELECT id, workspace_id, conversation_id, sender_id, receiver_id, body, is_read, read_at, created_at, expires_at
-       FROM chat_messages
-       WHERE conversation_id = ? AND workspace_id = ? AND expires_at > UTC_TIMESTAMP()
-       ORDER BY created_at ASC`,
-      [data.conversationId, workspaceId],
-    );
-
-    // Resolve other participant
     const otherId = (conv.user1_id === userId ? conv.user2_id : conv.user1_id) ?? "";
-    const partRow = await queryOne<Profile & { role: string | null }>(
-      `SELECT p.id, p.user_code, p.full_name, p.job_title, p.avatar_url, p.is_active, r.role
-       FROM profiles p
-       LEFT JOIN user_roles r ON p.id = r.user_id AND (r.workspace_id = ? OR r.workspace_id IS NULL)
-       WHERE p.id = ? LIMIT 1`,
-      [workspaceId, otherId],
-    );
+    const [messages, partRow] = await Promise.all([
+      query<ChatMessage>(
+        `SELECT id, workspace_id, conversation_id, sender_id, receiver_id, body, is_read, read_at, created_at, expires_at
+         FROM chat_messages
+         WHERE conversation_id = ? AND workspace_id = ? AND expires_at > UTC_TIMESTAMP()
+         ORDER BY created_at ASC`,
+        [data.conversationId, workspaceId],
+      ),
+      queryOne<Profile & { role: string | null }>(
+        `SELECT p.id, p.user_code, p.full_name, p.job_title, p.avatar_url, p.is_active, r.role
+         FROM profiles p
+         LEFT JOIN user_roles r ON p.id = r.user_id AND (r.workspace_id = ? OR r.workspace_id IS NULL)
+         WHERE p.id = ? LIMIT 1`,
+        [workspaceId, otherId],
+      ),
+    ]);
+
+    // Only write is_read UPDATE when unread messages for the viewer exist
+    const hasUnread = messages.some((m) => m.receiver_id === userId && !m.is_read);
+    if (hasUnread) {
+      await execute(
+        `UPDATE chat_messages
+         SET is_read = 1, read_at = UTC_TIMESTAMP()
+         WHERE conversation_id = ? AND receiver_id = ? AND is_read = 0 AND expires_at > UTC_TIMESTAMP()`,
+        [data.conversationId, userId],
+      );
+      for (const m of messages) {
+        if (m.receiver_id === userId && !m.is_read) {
+          m.is_read = true;
+        }
+      }
+    }
 
     const participant: ChatParticipant = {
       id: otherId,
@@ -451,6 +510,7 @@ export async function getChatMessagesCore(
       participant,
       messages,
       retentionDays,
+      unreadCleared: hasUnread,
     };
   }
 }

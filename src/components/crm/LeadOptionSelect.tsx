@@ -48,14 +48,16 @@ export function LeadOptionSelect({
 
   const elementId = id || `lead-option-${type}`;
 
-  // Query options for this type
+  // Share one cached workspace options query across all 6 LeadOptionSelect dropdowns
+  const scopeKey = isOwner ? "all-owner" : "all";
   const optionsQuery = useQuery({
-    queryKey: qk.leadOptions(workspace.id, type),
-    queryFn: () => listLeadOptions(workspace.id, type, isOwner),
+    queryKey: qk.leadOptions(workspace.id, scopeKey),
+    queryFn: () => listLeadOptions(workspace.id, undefined, isOwner),
     enabled: !!workspace.id,
+    staleTime: 10 * 60 * 1000,
   });
 
-  const allOptions = optionsQuery.data ?? [];
+  const allOptions = (optionsQuery.data ?? []).filter((o) => o.type === type);
 
   // Active options list
   const activeOptions = allOptions.filter((o) => Boolean(o.is_active));

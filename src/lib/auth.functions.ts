@@ -20,14 +20,17 @@ import {
   createSessionToken,
   parseSessionToken,
   setSessionCookie,
+  setSessionHintCookie,
   clearSessionCookie,
   readSessionCookie,
+  readSessionHintCookie,
   createViewAsToken,
   parseViewAsToken,
   setViewAsCookie,
   clearViewAsCookie,
   readViewAsCookie,
   requireMySqlAuth,
+  invalidateUserAuthCache,
 } from "./auth-server";
 
 /* --------------------------------- types ---------------------------------- */
@@ -60,6 +63,20 @@ export const loginAction = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const wsCode = canonicalWorkspaceCode(data.workspaceCode);
     const userCode = canonicalUserCode(data.userId);
+
+    // Rate-limit brute-force login attempts by client IP before bcrypt work
+    try {
+      const { getRequestHeaders } = await import("@tanstack/react-start/server");
+      const { extractClientIp, checkRateLimit } = await import("./server-guard");
+      const ip = extractClientIp(getRequestHeaders());
+      if (!checkRateLimit(`login:${ip}:${wsCode}`, 20, 60_000)) {
+        throw new Error("Too many sign-in attempts. Please wait a minute and try again.");
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Too many sign-in attempts")) {
+        throw err;
+      }
+    }
 
     // 1. Find workspace
     const isSuperAdmin = wsCode === PLATFORM_WORKSPACE_CODE;
@@ -124,6 +141,7 @@ export const loginAction = createServerFn({ method: "POST" })
     }
 
     // 6. Create session
+    await invalidateUserAuthCache(profile.id);
     const token = await createSessionToken(profile.id);
     await setSessionCookie(token);
 
@@ -139,6 +157,11 @@ export const loginAction = createServerFn({ method: "POST" })
 
 /** Logout: clear session cookie and any active view-as cookie. */
 export const logoutAction = createServerFn({ method: "POST" }).handler(async () => {
+  const token = await readSessionCookie();
+  if (token) {
+    const userId = await parseSessionToken(token);
+    if (userId) await invalidateUserAuthCache(userId);
+  }
   await clearViewAsCookie();
   await clearSessionCookie();
   return { ok: true };
@@ -146,11 +169,17 @@ export const logoutAction = createServerFn({ method: "POST" }).handler(async () 
 
 /** Get current session data from cookie. */
 export const getSessionAction = createServerFn({ method: "GET" }).handler(async () => {
-  const token = await readSessionCookie();
-  if (!token) return { authenticated: false as const };
+  const [token, hasHint] = await Promise.all([readSessionCookie(), readSessionHintCookie()]);
+  if (!token) {
+    if (hasHint) await clearSessionCookie();
+    return { authenticated: false as const };
+  }
 
   const userId = await parseSessionToken(token);
-  if (!userId) return { authenticated: false as const };
+  if (!userId) {
+    if (hasHint) await clearSessionCookie();
+    return { authenticated: false as const };
+  }
 
   const profile = await queryOne<Profile>("SELECT * FROM profiles WHERE id = ? LIMIT 1", [userId]);
   if (!profile || !profile.is_active) {
@@ -236,6 +265,10 @@ export const getSessionAction = createServerFn({ method: "GET" }).handler(async 
     } else {
       await clearViewAsCookie();
     }
+  }
+
+  if (hasHint !== "1") {
+    await setSessionHintCookie();
   }
 
   const effectiveUser = isViewingAs && viewAsUser ? viewAsUser : profile;
@@ -423,6 +456,16 @@ export const lookupPublicWorkspaceBranding = createServerFn({ method: "GET" })
   })
   .handler(
     async ({ data }): Promise<{ found: boolean; name?: string; logoUrl?: string | null }> => {
+      try {
+        const { getRequestHeaders } = await import("@tanstack/react-start/server");
+        const { extractClientIp, checkRateLimit } = await import("./server-guard");
+        const ip = extractClientIp(getRequestHeaders());
+        if (!checkRateLimit(`branding:${ip}`, 60, 60_000)) {
+          return { found: false };
+        }
+      } catch {
+        // Ignore if headers are unavailable outside HTTP request context
+      }
       return lookupPublicWorkspaceBrandingCore(data.workspaceCode);
     },
   );

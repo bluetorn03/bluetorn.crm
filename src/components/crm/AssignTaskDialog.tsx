@@ -62,6 +62,7 @@ export function AssignTaskDialog({
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: qk.tasks(workspace.id) });
+      queryClient.invalidateQueries({ queryKey: ["dashboard", workspace.id] });
       queryClient.invalidateQueries({ queryKey: ["notifications"] });
       const memberName =
         assignedTo === "unassigned"

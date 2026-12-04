@@ -1,5 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
-import { requireMySqlAuth, assertNotViewingAs, assertPermission } from "./auth-server";
+import {
+  requireMySqlAuth,
+  assertNotViewingAs,
+  assertPermission,
+  invalidateUserAuthCache,
+} from "./auth-server";
 import { hashPassword, isSuperAdmin, canManageWorkspaceUsers } from "./server-utils";
 import { query, queryOne, execute, transaction, uuid } from "./db";
 import { recordAuditEvent } from "./audit-logger";
@@ -54,12 +59,26 @@ type WorkspaceUserInput = {
   password: string;
 };
 
+let _platformInitialized = false;
+
+/** Reset cached setup check (e.g. after bootstrap or test setup). */
+export function resetPlatformStatusCache(): void {
+  _platformInitialized = false;
+}
+
 /** Whether the platform already has a Super Admin. Safe to call signed out. */
 export const getPlatformStatus = createServerFn({ method: "GET" }).handler(async () => {
+  if (_platformInitialized) {
+    return { initialized: true };
+  }
   const row = await queryOne<{ cnt: number }>(
     "SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'super_admin'",
   );
-  return { initialized: (row?.cnt ?? 0) > 0 };
+  const initialized = (row?.cnt ?? 0) > 0;
+  if (initialized) {
+    _platformInitialized = true;
+  }
+  return { initialized };
 });
 
 /** One-time creation of the first platform Super Admin. Refuses once one exists. */
@@ -117,6 +136,7 @@ export const bootstrapPlatform = createServerFn({ method: "POST" })
 
     // Seed default lead options for platform workspace
     await ensureDefaultLeadOptionsInternal(platformWs.id, userId);
+    _platformInitialized = true;
 
     return { ok: true, workspaceCode: PLATFORM_WORKSPACE_CODE, userCode };
   });
@@ -407,6 +427,7 @@ export const setUserActive = createServerFn({ method: "POST" })
         data.userId,
       ]);
     }
+    await invalidateUserAuthCache(data.userId);
 
     await recordAuditEvent({
       action: data.isActive ? "user.reactivated" : "user.deactivated",

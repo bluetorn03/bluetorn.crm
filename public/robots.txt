@@ -3,6 +3,8 @@ Disallow: /app/
 Disallow: /admin/
 Disallow: /api/
 Disallow: /_server/
+Disallow: /_serverFn/
+Disallow: /invoice/
 Disallow: /setup
 Allow: /
 

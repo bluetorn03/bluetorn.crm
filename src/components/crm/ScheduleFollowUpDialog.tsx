@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarClock, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -20,7 +20,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { DateTimeField } from "@/components/common/DateTimeField";
-import { updateLead, logLeadActivity, qk, type Lead } from "@/lib/crm-api";
+import { listLeads, updateLead, logLeadActivity, qk, type Lead } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
 import { formatDateTime } from "@/lib/format";
 import { toast } from "sonner";
@@ -40,33 +40,55 @@ export function ScheduleFollowUpDialog({
   open,
   onOpenChange,
   lead,
+  defaultDate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  lead: Lead;
+  lead?: Lead | null | undefined;
+  defaultDate?: string | null | undefined;
 }) {
   const { workspace, user } = useSession();
   const queryClient = useQueryClient();
 
-  const [dateValue, setDateValue] = useState<string | null>(lead?.next_follow_up ?? null);
+  const [selectedLeadId, setSelectedLeadId] = useState<string>(lead?.id ?? "");
+  const [dateValue, setDateValue] = useState<string | null>(
+    lead?.next_follow_up ?? defaultDate ?? null,
+  );
   const [type, setType] = useState<string>("Call");
   const [note, setNote] = useState<string>("");
 
+  const leadsQuery = useQuery({
+    queryKey: qk.leads(workspace.id),
+    queryFn: () => listLeads(workspace.id),
+    enabled: !!workspace.id && open && !lead,
+  });
+
+  const activeLead =
+    lead ?? leadsQuery.data?.find((l) => l.id === selectedLeadId) ?? null;
+
   useEffect(() => {
     if (lead) {
+      setSelectedLeadId(lead.id);
       setDateValue(lead.next_follow_up ?? null);
       setNote("");
+    } else if (open) {
+      setSelectedLeadId("");
+      setDateValue(defaultDate ?? null);
+      setNote("");
     }
-  }, [lead, open]);
+  }, [lead, open, defaultDate]);
 
   const saveMutation = useMutation<void, Error, boolean>({
     mutationFn: async (clear: boolean = false) => {
+      if (!activeLead) {
+        throw new Error("Please select a lead first.");
+      }
       const nextDate = clear ? null : dateValue;
       if (!clear && !nextDate) {
         throw new Error("Please select a date and time for the follow-up.");
       }
 
-      await updateLead(lead.id, {
+      await updateLead(activeLead.id, {
         next_follow_up: nextDate,
       });
 
@@ -77,7 +99,7 @@ export function ScheduleFollowUpDialog({
 
       await logLeadActivity({
         workspace_id: workspace.id,
-        lead_id: lead.id,
+        lead_id: activeLead.id,
         type: clear ? "Follow-up Cancelled" : "Follow-up",
         note: activityNote,
         actor_id: user.id,
@@ -85,9 +107,12 @@ export function ScheduleFollowUpDialog({
       }).catch((err) => console.warn("Activity log error", err));
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: qk.lead(lead.id) });
+      if (activeLead) {
+        queryClient.invalidateQueries({ queryKey: qk.lead(activeLead.id) });
+        queryClient.invalidateQueries({ queryKey: qk.leadActivity(activeLead.id) });
+      }
       queryClient.invalidateQueries({ queryKey: qk.leads(workspace.id) });
-      queryClient.invalidateQueries({ queryKey: qk.leadActivity(lead.id) });
+      queryClient.invalidateQueries({ queryKey: ["dashboard", workspace.id] });
       toast.success(variables ? "Follow-up cancelled." : "Follow-up scheduled successfully.");
       onOpenChange(false);
     },
@@ -114,6 +139,10 @@ export function ScheduleFollowUpDialog({
     saveMutation.mutate(true);
   };
 
+  const availableLeads = (leadsQuery.data ?? []).filter(
+    (l) => l.status !== "Won" && l.status !== "Lost",
+  );
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="w-[calc(100vw-2rem)] max-w-md max-h-[calc(100dvh-2rem)] sm:max-h-[90dvh] flex flex-col p-4 sm:p-6 overflow-hidden gap-0 rounded-lg">
@@ -121,15 +150,42 @@ export function ScheduleFollowUpDialog({
           <DialogTitle className="flex items-center gap-2 text-base sm:text-lg">
             <CalendarClock className="h-5 w-5 text-primary shrink-0" />
             <span className="truncate">
-              {lead?.next_follow_up ? "Edit Follow-Up" : "Schedule Follow-Up"}
+              {activeLead?.next_follow_up ? "Edit Follow-Up" : "Schedule Follow-Up"}
             </span>
           </DialogTitle>
           <DialogDescription className="truncate text-xs sm:text-sm">
-            Set the next follow-up date and reminder for {lead?.name}.
+            {activeLead
+              ? `Set the next follow-up date and reminder for ${activeLead.name}.`
+              : "Pick an active lead and set their next follow-up reminder."}
           </DialogDescription>
         </DialogHeader>
 
         <div className="flex-1 min-h-0 overflow-y-auto space-y-4 py-4 pr-0.5 min-w-0 w-full">
+          {!lead && (
+            <div className="space-y-1.5 min-w-0 w-full">
+              <Label htmlFor="fuLead">Lead *</Label>
+              <Select value={selectedLeadId} onValueChange={setSelectedLeadId}>
+                <SelectTrigger id="fuLead" className="w-full h-9 text-xs sm:text-sm">
+                  <SelectValue placeholder="Select an active lead" />
+                </SelectTrigger>
+                <SelectContent>
+                  {availableLeads.length === 0 ? (
+                    <SelectItem value="__empty" disabled>
+                      No active leads available
+                    </SelectItem>
+                  ) : (
+                    availableLeads.map((l) => (
+                      <SelectItem key={l.id} value={l.id}>
+                        {l.name}
+                        {l.phone ? ` (${l.phone})` : ""}
+                      </SelectItem>
+                    ))
+                  )}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
           <div className="space-y-1.5 min-w-0 w-full">
             <DateTimeField
               label="Follow-up Date & Time *"
@@ -169,7 +225,7 @@ export function ScheduleFollowUpDialog({
         </div>
 
         <DialogFooter className="shrink-0 pt-3 border-t border-border flex flex-col-reverse gap-2.5 sm:flex-row sm:items-center sm:justify-between w-full min-w-0">
-          {lead?.next_follow_up ? (
+          {activeLead?.next_follow_up ? (
             <Button
               type="button"
               variant="ghost"
@@ -200,7 +256,7 @@ export function ScheduleFollowUpDialog({
               size="sm"
               className="flex-1 sm:flex-none"
               onClick={handleSave}
-              disabled={saveMutation.isPending || !dateValue}
+              disabled={saveMutation.isPending || !dateValue || !activeLead}
             >
               {saveMutation.isPending && (
                 <Loader2 className="mr-1.5 h-4 w-4 animate-spin shrink-0" />
