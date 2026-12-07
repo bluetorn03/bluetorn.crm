@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { FileText, Plus, Search, Users, X } from "lucide-react";
+import { FileText, Plus, Search, Trash2, Users, X } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
 import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
@@ -15,8 +15,9 @@ import { PermissionGate } from "@/components/app/PermissionGate";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkSelectionBar, SelectModeToggle } from "@/components/crm/BulkSelectionBar";
 import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
+import { BulkDeleteDialog } from "@/components/crm/BulkDeleteDialog";
 import { listInvoices, listMembers, qk } from "@/lib/crm-api";
 import { useSession } from "@/hooks/use-session";
 import { useBulkSelection } from "@/hooks/use-bulk-selection";
@@ -52,6 +53,7 @@ function InvoicesContent() {
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   const selection = useBulkSelection();
 
@@ -74,6 +76,7 @@ function InvoicesContent() {
     dbRole !== "employee" &&
     role !== "Employee" &&
     can("finance.invoices.edit");
+  const canBulkSelect = !isViewingAs;
 
   const filteredInvoices = useMemo(() => {
     const list = invoicesQuery.data ?? [];
@@ -230,14 +233,17 @@ function InvoicesContent() {
         )}
       </div>
 
-      {canAssignInvoices && (
+      {canBulkSelect && (
         <BulkSelectionBar
           selectedCount={selection.selectedCount}
+          selectionMode={selection.selectionMode}
           visibleIds={assignableVisibleIds}
           allFilteredIds={assignableFilteredIds}
           selectedVisibleCount={selection.countSelectedIn(assignableFilteredIds)}
+          isAllPageSelected={selection.isAllSelected(assignableVisibleIds)}
           entitySingular="invoice"
           entityPlural="invoices"
+          onTogglePage={() => selection.toggleAll(assignableVisibleIds)}
           onSelectAllFiltered={() => selection.selectAll(assignableFilteredIds)}
           onClearSelection={() => selection.deselectAll()}
           onKeepVisibleOnly={() =>
@@ -246,15 +252,29 @@ function InvoicesContent() {
             )
           }
           actions={
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 text-xs"
-              onClick={() => setBulkAssignOpen(true)}
-            >
-              <Users className="mr-1.5 h-3.5 w-3.5" />
-              Assign / Reassign
-            </Button>
+            <>
+              {canAssignInvoices && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => setBulkAssignOpen(true)}
+                >
+                  <Users className="mr-1.5 h-3.5 w-3.5" />
+                  Assign / Reassign
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Delete
+              </Button>
+            </>
           }
         />
       )}
@@ -265,6 +285,14 @@ function InvoicesContent() {
         entityType="invoice"
         selectedIds={selection.selectedIds}
         extraWarning="Only CRM ownership (Assigned To) is updated; invoice totals, line items, and payments remain untouched. Cancelled invoices are excluded."
+        onSuccess={() => selection.deselectAll()}
+      />
+      <BulkDeleteDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
+        entityType="invoice"
+        selectedIds={selection.selectedIds}
+        extraWarning="Only Draft invoices can be deleted. Issued, Sent, Paid, Overdue, and Cancelled invoices are protected and will be skipped."
         onSuccess={() => selection.deselectAll()}
       />
 
@@ -291,9 +319,6 @@ function InvoicesContent() {
             );
           }
 
-          const allVisibleSelected = selection.isAllSelected(assignableVisibleIds);
-          const someVisibleSelected = selection.isIndeterminate(assignableVisibleIds);
-
           return (
             <SectionCard bodyClassName="p-0">
               <DisplayRecordsHeader
@@ -305,6 +330,20 @@ function InvoicesContent() {
                 onPageSizeChange={pagination.handlePageSizeChange}
                 entitySingular="invoice"
                 entityPlural="invoices"
+                leftExtra={
+                  canBulkSelect && assignableVisibleIds.length > 0 ? (
+                    <SelectModeToggle
+                      active={selection.selectionMode || selection.selectedCount > 0}
+                      onToggle={() => {
+                        if (selection.selectedCount > 0 || selection.selectionMode) {
+                          selection.deselectAll();
+                        } else {
+                          selection.toggleSelectionMode();
+                        }
+                      }}
+                    />
+                  ) : null
+                }
                 rightExtra={
                   <span className="font-medium text-foreground">
                     Total:{" "}
@@ -318,23 +357,14 @@ function InvoicesContent() {
                 <table className="w-full text-left text-sm">
                   <thead>
                     <tr className="border-b border-border text-muted-foreground text-xs uppercase tracking-wider">
-                      {canAssignInvoices && (
-                        <th className="w-10 px-4 py-3">
-                          <Checkbox
-                            checked={
-                              allVisibleSelected
-                                ? true
-                                : someVisibleSelected
-                                  ? "indeterminate"
-                                  : false
-                            }
-                            disabled={assignableVisibleIds.length === 0}
-                            onCheckedChange={() => selection.toggleAll(assignableVisibleIds)}
-                            aria-label="Select all assignable invoices on page"
-                          />
-                        </th>
-                      )}
-                      <th className="px-4 py-3">Invoice #</th>
+                      <th
+                        className={
+                          "pr-4 py-3 transition-all " +
+                          (selection.showCheckboxes ? "pl-10" : "pl-4")
+                        }
+                      >
+                        Invoice #
+                      </th>
                       <th className="px-4 py-3">Customer</th>
                       <th className="px-4 py-3">Issue Date</th>
                       <th className="px-4 py-3">Due Date</th>
@@ -364,32 +394,38 @@ function InvoicesContent() {
                             (checked ? "bg-primary/5" : "")
                           }
                         >
-                          {canAssignInvoices && (
-                            <td className="px-4 py-3.5">
-                              <Checkbox
-                                checked={checked}
-                                disabled={isCancelled}
-                                title={
-                                  isCancelled
-                                    ? "Cancelled invoices cannot be reassigned"
-                                    : `Select invoice ${inv.invoice_number}`
-                                }
-                                onCheckedChange={() => selection.toggleItem(inv.id)}
-                                aria-label={`Select invoice ${inv.invoice_number}`}
-                              />
-                            </td>
-                          )}
-                          <td className="px-4 py-3.5 font-mono font-medium text-foreground">
-                            <Link
-                              to="/app/finance/invoices/$invoiceId"
-                              params={{ invoiceId: inv.id }}
-                              className="text-primary hover:underline"
+                          <td className="p-0 font-mono font-medium text-foreground">
+                            <div
+                              className={
+                                "relative flex items-center py-3.5 pr-4 transition-all " +
+                                (selection.showCheckboxes ? "pl-10" : "pl-4")
+                              }
                             >
-                              {inv.invoice_number}
-                            </Link>
-                            <span className="block text-[11px] text-muted-foreground font-sans">
-                              {inv.invoice_type || "Tax Invoice"}
-                            </span>
+                              {canBulkSelect && !isCancelled && selection.showCheckboxes && (
+                                <div
+                                  className="absolute left-3.5 top-1/2 -translate-y-1/2 z-10"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <Checkbox
+                                    checked={checked}
+                                    onCheckedChange={() => selection.toggleItem(inv.id)}
+                                    aria-label={`Select invoice ${inv.invoice_number}`}
+                                  />
+                                </div>
+                              )}
+                              <div>
+                                <Link
+                                  to="/app/finance/invoices/$invoiceId"
+                                  params={{ invoiceId: inv.id }}
+                                  className="text-primary hover:underline"
+                                >
+                                  {inv.invoice_number}
+                                </Link>
+                                <span className="block text-[11px] text-muted-foreground font-sans">
+                                  {inv.invoice_type || "Tax Invoice"}
+                                </span>
+                              </div>
+                            </div>
                           </td>
                           <td className="px-4 py-3.5 font-medium text-foreground">
                             {inv.customer_name || "Direct Customer"}

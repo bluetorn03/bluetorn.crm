@@ -30,8 +30,9 @@ import { AddCustomerDialog } from "@/components/crm/AddCustomerDialog";
 import { EditCustomerDialog } from "@/components/crm/EditCustomerDialog";
 import { DeleteCustomerDialog } from "@/components/crm/DeleteCustomerDialog";
 import { AssignCustomerDialog } from "@/components/crm/AssignCustomerDialog";
-import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkSelectionBar, SelectModeToggle } from "@/components/crm/BulkSelectionBar";
 import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
+import { BulkDeleteDialog } from "@/components/crm/BulkDeleteDialog";
 import {
   BulkImportExportDialog,
   exportContactsToCsv,
@@ -67,6 +68,7 @@ function CustomersPage() {
       dbRole === "owner" ||
       dbRole === "manager" ||
       dbRole === "super_admin");
+  const canBulkSelect = !isViewingAs;
 
   const [view, setView] = useState<(typeof views)[number]>("All");
   const [customerType, setCustomerType] = useState<string>("All");
@@ -78,6 +80,7 @@ function CustomersPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [assigningCustomer, setAssigningCustomer] = useState<Customer | null>(null);
   const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
 
@@ -353,14 +356,17 @@ function CustomersPage() {
         )}
       </div>
 
-      {canAssign && (
+      {canBulkSelect && (
         <BulkSelectionBar
           selectedCount={selection.selectedCount}
+          selectionMode={selection.selectionMode}
           visibleIds={visibleCustomerIds}
           allFilteredIds={allFilteredCustomerIds}
           selectedVisibleCount={selection.countSelectedIn(allFilteredCustomerIds)}
+          isAllPageSelected={selection.isAllSelected(visibleCustomerIds)}
           entitySingular="customer"
           entityPlural="customers"
+          onTogglePage={() => selection.toggleAll(visibleCustomerIds)}
           onSelectAllFiltered={() => selection.selectAll(allFilteredCustomerIds)}
           onClearSelection={() => selection.deselectAll()}
           onKeepVisibleOnly={() =>
@@ -369,15 +375,29 @@ function CustomersPage() {
             )
           }
           actions={
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 text-xs"
-              onClick={() => setBulkAssignOpen(true)}
-            >
-              <Users className="mr-1.5 h-3.5 w-3.5" />
-              Assign / Reassign
-            </Button>
+            <>
+              {canAssign && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => setBulkAssignOpen(true)}
+                >
+                  <Users className="mr-1.5 h-3.5 w-3.5" />
+                  Assign / Reassign
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Delete
+              </Button>
+            </>
           }
         />
       )}
@@ -385,6 +405,13 @@ function CustomersPage() {
       <BulkAssignDialog
         open={bulkAssignOpen}
         onOpenChange={setBulkAssignOpen}
+        entityType="customer"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
+      <BulkDeleteDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
         entityType="customer"
         selectedIds={selection.selectedIds}
         onSuccess={() => selection.deselectAll()}
@@ -403,9 +430,6 @@ function CustomersPage() {
             );
           }
 
-          const allVisibleSelected = selection.isAllSelected(visibleCustomerIds);
-          const someVisibleSelected = selection.isIndeterminate(visibleCustomerIds);
-
           return (
             <SectionCard bodyClassName="p-0">
               <DisplayRecordsHeader
@@ -418,23 +442,17 @@ function CustomersPage() {
                 entitySingular="customer"
                 entityPlural="customers"
                 leftExtra={
-                  canAssign ? (
-                    <label className="flex items-center gap-2 cursor-pointer select-none">
-                      <Checkbox
-                        checked={
-                          allVisibleSelected
-                            ? true
-                            : someVisibleSelected
-                              ? "indeterminate"
-                              : false
+                  canBulkSelect ? (
+                    <SelectModeToggle
+                      active={selection.selectionMode || selection.selectedCount > 0}
+                      onToggle={() => {
+                        if (selection.selectedCount > 0 || selection.selectionMode) {
+                          selection.deselectAll();
+                        } else {
+                          selection.toggleSelectionMode();
                         }
-                        onCheckedChange={() => selection.toggleAll(visibleCustomerIds)}
-                        aria-label="Select all visible customers"
-                      />
-                      <span className="text-xs font-medium text-foreground">
-                        {allVisibleSelected ? "Deselect page" : "Select page"}
-                      </span>
-                    </label>
+                      }}
+                    />
                   ) : null
                 }
               />
@@ -450,7 +468,7 @@ function CustomersPage() {
                       }
                     >
                       <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
-                        {canAssign && (
+                        {canBulkSelect && selection.showCheckboxes && (
                           <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
                             <Checkbox
                               checked={checked}

@@ -53,8 +53,9 @@ import { EditLeadDialog } from "@/components/crm/EditLeadDialog";
 import { ScheduleFollowUpDialog } from "@/components/crm/ScheduleFollowUpDialog";
 import { DeleteLeadDialog } from "@/components/crm/DeleteLeadDialog";
 import { AssignLeadDialog } from "@/components/crm/AssignLeadDialog";
-import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkSelectionBar, SelectModeToggle } from "@/components/crm/BulkSelectionBar";
 import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
+import { BulkDeleteDialog } from "@/components/crm/BulkDeleteDialog";
 import {
   BulkImportExportDialog,
   exportContactsToCsv,
@@ -88,6 +89,7 @@ function LeadsPage() {
       dbRole === "owner" ||
       dbRole === "manager" ||
       dbRole === "super_admin");
+  const canBulkSelect = !isViewingAs;
 
   const [status, setStatus] = useState<string>("All");
   const [q, setQ] = useState("");
@@ -103,6 +105,7 @@ function LeadsPage() {
   // Active dialog states
   const [assigningLead, setAssigningLead] = useState<Lead | null>(null);
   const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [editingLead, setEditingLead] = useState<Lead | null>(null);
   const [followUpLead, setFollowUpLead] = useState<Lead | null>(null);
   const [deletingLead, setDeletingLead] = useState<Lead | null>(null);
@@ -458,14 +461,17 @@ function LeadsPage() {
       </div>
 
       {/* Bulk Multi-Select Action Bar */}
-      {canAssign && (
+      {canBulkSelect && (
         <BulkSelectionBar
           selectedCount={selection.selectedCount}
+          selectionMode={selection.selectionMode}
           visibleIds={visibleLeadIds}
           allFilteredIds={allFilteredLeadIds}
           selectedVisibleCount={selection.countSelectedIn(allFilteredLeadIds)}
+          isAllPageSelected={selection.isAllSelected(visibleLeadIds)}
           entitySingular="lead"
           entityPlural="leads"
+          onTogglePage={() => selection.toggleAll(visibleLeadIds)}
           onSelectAllFiltered={() => selection.selectAll(allFilteredLeadIds)}
           onClearSelection={() => selection.deselectAll()}
           onKeepVisibleOnly={() =>
@@ -474,15 +480,29 @@ function LeadsPage() {
             )
           }
           actions={
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 text-xs"
-              onClick={() => setBulkAssignOpen(true)}
-            >
-              <Users className="mr-1.5 h-3.5 w-3.5" />
-              Assign / Reassign
-            </Button>
+            <>
+              {canAssign && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => setBulkAssignOpen(true)}
+                >
+                  <Users className="mr-1.5 h-3.5 w-3.5" />
+                  Assign / Reassign
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Delete
+              </Button>
+            </>
           }
         />
       )}
@@ -501,9 +521,6 @@ function LeadsPage() {
             );
           }
 
-          const allVisibleSelected = selection.isAllSelected(visibleLeadIds);
-          const someVisibleSelected = selection.isIndeterminate(visibleLeadIds);
-
           return (
             <SectionCard bodyClassName="p-0">
               <DisplayRecordsHeader
@@ -516,23 +533,17 @@ function LeadsPage() {
                 entitySingular="lead"
                 entityPlural="leads"
                 leftExtra={
-                  canAssign ? (
-                    <label className="flex items-center gap-2 cursor-pointer select-none">
-                      <Checkbox
-                        checked={
-                          allVisibleSelected
-                            ? true
-                            : someVisibleSelected
-                              ? "indeterminate"
-                              : false
+                  canBulkSelect ? (
+                    <SelectModeToggle
+                      active={selection.selectionMode || selection.selectedCount > 0}
+                      onToggle={() => {
+                        if (selection.selectedCount > 0 || selection.selectionMode) {
+                          selection.deselectAll();
+                        } else {
+                          selection.toggleSelectionMode();
                         }
-                        onCheckedChange={() => selection.toggleAll(visibleLeadIds)}
-                        aria-label="Select all visible leads"
-                      />
-                      <span className="text-xs font-medium text-foreground">
-                        {allVisibleSelected ? "Deselect page" : "Select page"}
-                      </span>
-                    </label>
+                      }}
+                    />
                   ) : null
                 }
               />
@@ -548,7 +559,7 @@ function LeadsPage() {
                       }
                     >
                       <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
-                        {canAssign && (
+                        {canBulkSelect && selection.showCheckboxes && (
                           <div
                             className="shrink-0 pt-0.5"
                             onClick={(e) => e.stopPropagation()}
@@ -676,6 +687,13 @@ function LeadsPage() {
       <BulkAssignDialog
         open={bulkAssignOpen}
         onOpenChange={setBulkAssignOpen}
+        entityType="lead"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
+      <BulkDeleteDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
         entityType="lead"
         selectedIds={selection.selectedIds}
         onSuccess={() => selection.deselectAll()}
