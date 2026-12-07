@@ -399,6 +399,164 @@ export const bulkAssignRecordsFn = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => bulkAssignRecordsCore(context, data));
 
+export interface BulkDeleteResult {
+  deletedCount: number;
+  skippedCount: number;
+  skippedReasons: string[];
+}
+
+export async function bulkDeleteRecordsCore(
+  context: CrmServerAuthContext,
+  data: {
+    workspaceId?: string;
+    entityType: BulkAssignEntityType;
+    ids: string[];
+  },
+): Promise<BulkDeleteResult> {
+  assertNotViewingAs(context, "Bulk deletion");
+
+  if (context.role !== "owner" && context.role !== "super_admin") {
+    throw new Error(
+      "FORBIDDEN: Users cannot delete records. Please contact your workspace Admin if any data needs to be deleted.",
+    );
+  }
+
+  const meta = BULK_ASSIGN_ENTITY_META[data.entityType];
+  if (!meta) {
+    throw new Error(`Invalid entity type for bulk deletion: ${String(data.entityType)}`);
+  }
+
+  const wsId = getTargetWorkspaceId(data.workspaceId, context);
+
+  if (data.entityType === "invoice") {
+    await assertPermission(context, "finance.invoices.delete", wsId);
+  }
+
+  const uniqueIds = Array.from(
+    new Set((data.ids || []).filter((id): id is string => typeof id === "string" && id.trim().length > 0)),
+  );
+  if (uniqueIds.length === 0) {
+    throw new Error("Please select at least one record to delete.");
+  }
+  if (uniqueIds.length > 200) {
+    throw new Error("You can bulk delete up to 200 records at a time.");
+  }
+
+  const txResult = await transaction(async (conn) => {
+    const placeholders = uniqueIds.map(() => "?").join(", ");
+    const [existingRows] = await conn.execute(
+      `SELECT id, ${meta.labelCol} AS label, status
+       FROM \`${meta.table}\`
+       WHERE workspace_id = ? AND id IN (${placeholders})
+       FOR UPDATE`,
+      [wsId, ...uniqueIds],
+    );
+
+    const rows = existingRows as Array<{
+      id: string;
+      label: string | null;
+      status: string | null;
+    }>;
+
+    const missingCount = uniqueIds.length - rows.length;
+    const skippedReasons: string[] = [];
+    if (missingCount > 0) {
+      skippedReasons.push(`${missingCount} record(s) not found or outside workspace`);
+    }
+
+    let eligibleRows = rows;
+    let protectedInvoiceCount = 0;
+    if (data.entityType === "invoice") {
+      eligibleRows = rows.filter((r) => r.status === "Draft");
+      protectedInvoiceCount = rows.length - eligibleRows.length;
+      if (protectedInvoiceCount > 0) {
+        skippedReasons.push(
+          `${protectedInvoiceCount} non-Draft invoice(s) protected by financial policy and skipped`,
+        );
+      }
+    }
+
+    const skippedCount = missingCount + protectedInvoiceCount;
+    if (eligibleRows.length === 0) {
+      return {
+        deletedCount: 0,
+        skippedCount,
+        skippedReasons,
+        deletedRows: eligibleRows,
+      };
+    }
+
+    const deleteIds = eligibleRows.map((r) => r.id);
+    const deletePlaceholders = deleteIds.map(() => "?").join(", ");
+
+    if (data.entityType === "invoice") {
+      await conn.execute(
+        `DELETE FROM invoice_items WHERE invoice_id IN (${deletePlaceholders})`,
+        deleteIds,
+      );
+    } else if (
+      data.entityType === "lead" ||
+      data.entityType === "customer" ||
+      data.entityType === "property"
+    ) {
+      await conn.execute(
+        `DELETE FROM document_attachments
+         WHERE workspace_id = ? AND entity_type = ? AND entity_id IN (${deletePlaceholders})`,
+        [wsId, data.entityType, ...deleteIds],
+      );
+    }
+
+    await conn.execute(
+      `DELETE FROM \`${meta.table}\` WHERE workspace_id = ? AND id IN (${deletePlaceholders})`,
+      [wsId, ...deleteIds],
+    );
+
+    return {
+      deletedCount: eligibleRows.length,
+      skippedCount,
+      skippedReasons,
+      deletedRows: eligibleRows,
+    };
+  });
+
+  if (txResult.deletedCount > 0) {
+    const label = txResult.deletedCount === 1 ? meta.singular : meta.plural;
+    await recordAuditEvent({
+      action: `${data.entityType}.bulk_deleted`,
+      status: "success",
+      workspaceId: wsId,
+      actorId: context.userId,
+      actorLabel: context.role,
+      entityType: data.entityType,
+      entityId: txResult.deletedCount === 1 ? txResult.deletedRows[0]!.id : null,
+      summary: `Bulk deleted ${txResult.deletedCount} ${label}`,
+      metadata: {
+        count: txResult.deletedCount,
+        skippedCount: txResult.skippedCount,
+        ids: txResult.deletedRows.map((r) => r.id),
+        labels: txResult.deletedRows.slice(0, 20).map((r) => r.label),
+      },
+    });
+  }
+
+  return {
+    deletedCount: txResult.deletedCount,
+    skippedCount: txResult.skippedCount,
+    skippedReasons: txResult.skippedReasons,
+  };
+}
+
+export const bulkDeleteRecordsFn = createServerFn({ method: "POST" })
+  .middleware([requireMySqlAuth])
+  .validator(
+    (input: {
+      workspaceId?: string;
+      entityType: BulkAssignEntityType;
+      ids: string[];
+    }) => input,
+  )
+  .handler(async ({ data, context }) => bulkDeleteRecordsCore(context, data));
+
 /**
  * Normalizes ISO or Date-like timestamp strings into canonical UTC MySQL DATETIME ("YYYY-MM-DD HH:MM:SS").
  * Ensures compatibility with strict-mode MariaDB/MySQL DATETIME columns.

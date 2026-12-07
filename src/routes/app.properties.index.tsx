@@ -28,8 +28,9 @@ import { AddPropertyDialog } from "@/components/crm/AddPropertyDialog";
 import { EditPropertyDialog } from "@/components/crm/EditPropertyDialog";
 import { DeletePropertyDialog } from "@/components/crm/DeletePropertyDialog";
 import { AssignPropertyDialog } from "@/components/crm/AssignPropertyDialog";
-import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkSelectionBar, SelectModeToggle } from "@/components/crm/BulkSelectionBar";
 import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
+import { BulkDeleteDialog } from "@/components/crm/BulkDeleteDialog";
 
 export const Route = createFileRoute("/app/properties/")({
   head: () => ({
@@ -63,6 +64,7 @@ function PropertiesPage() {
       dbRole === "owner" ||
       dbRole === "manager" ||
       dbRole === "super_admin");
+  const canBulkSelect = !isViewingAs;
 
   const [filter, setFilter] = useState<(typeof filters)[number]>("All");
   const [propertyType, setPropertyType] = useState<string>("All");
@@ -73,6 +75,7 @@ function PropertiesPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [assigningProperty, setAssigningProperty] = useState<Property | null>(null);
   const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [editingProperty, setEditingProperty] = useState<Property | null>(null);
   const [deletingProperty, setDeletingProperty] = useState<Property | null>(null);
 
@@ -270,14 +273,17 @@ function PropertiesPage() {
         </button>
       </div>
 
-      {canAssign && (
+      {canBulkSelect && (
         <BulkSelectionBar
           selectedCount={selection.selectedCount}
+          selectionMode={selection.selectionMode}
           visibleIds={visiblePropertyIds}
           allFilteredIds={allFilteredPropertyIds}
           selectedVisibleCount={selection.countSelectedIn(allFilteredPropertyIds)}
+          isAllPageSelected={selection.isAllSelected(visiblePropertyIds)}
           entitySingular="property"
           entityPlural="properties"
+          onTogglePage={() => selection.toggleAll(visiblePropertyIds)}
           onSelectAllFiltered={() => selection.selectAll(allFilteredPropertyIds)}
           onClearSelection={() => selection.deselectAll()}
           onKeepVisibleOnly={() =>
@@ -286,15 +292,29 @@ function PropertiesPage() {
             )
           }
           actions={
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 text-xs"
-              onClick={() => setBulkAssignOpen(true)}
-            >
-              <Users className="mr-1.5 h-3.5 w-3.5" />
-              Assign / Reassign
-            </Button>
+            <>
+              {canAssign && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => setBulkAssignOpen(true)}
+                >
+                  <Users className="mr-1.5 h-3.5 w-3.5" />
+                  Assign / Reassign
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Delete
+              </Button>
+            </>
           }
         />
       )}
@@ -302,6 +322,13 @@ function PropertiesPage() {
       <BulkAssignDialog
         open={bulkAssignOpen}
         onOpenChange={setBulkAssignOpen}
+        entityType="property"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
+      <BulkDeleteDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
         entityType="property"
         selectedIds={selection.selectedIds}
         onSuccess={() => selection.deselectAll()}
@@ -320,9 +347,6 @@ function PropertiesPage() {
             );
           }
 
-          const allVisibleSelected = selection.isAllSelected(visiblePropertyIds);
-          const someVisibleSelected = selection.isIndeterminate(visiblePropertyIds);
-
           return (
             <div className="space-y-3">
               <div className="rounded-xl border border-border bg-card overflow-hidden">
@@ -336,23 +360,17 @@ function PropertiesPage() {
                   entitySingular="property"
                   entityPlural="properties"
                   leftExtra={
-                    canAssign ? (
-                      <label className="flex items-center gap-2 cursor-pointer select-none">
-                        <Checkbox
-                          checked={
-                            allVisibleSelected
-                              ? true
-                              : someVisibleSelected
-                                ? "indeterminate"
-                                : false
+                    canBulkSelect ? (
+                      <SelectModeToggle
+                        active={selection.selectionMode || selection.selectedCount > 0}
+                        onToggle={() => {
+                          if (selection.selectedCount > 0 || selection.selectionMode) {
+                            selection.deselectAll();
+                          } else {
+                            selection.toggleSelectionMode();
                           }
-                          onCheckedChange={() => selection.toggleAll(visiblePropertyIds)}
-                          aria-label="Select all visible properties"
-                        />
-                        <span className="text-xs font-medium text-foreground">
-                          {allVisibleSelected ? "Deselect page" : "Select page"}
-                        </span>
-                      </label>
+                        }}
+                      />
                     ) : null
                   }
                 />
@@ -372,40 +390,54 @@ function PropertiesPage() {
                         (checked ? "ring-2 ring-primary border-primary" : "")
                       }
                     >
-                      <Link
-                        to="/app/properties/$propertyId"
-                        params={{ propertyId: p.id }}
-                        className="block flex-1"
-                      >
-                        {p.image_url ? (
-                          <div className="relative">
-                            <img
-                              src={p.image_url}
-                              alt={p.name}
-                              loading="lazy"
-                              width={1024}
-                              height={768}
-                              className="h-44 w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
+                      <div className="relative">
+                        <Link
+                          to="/app/properties/$propertyId"
+                          params={{ propertyId: p.id }}
+                          className="block flex-1"
+                        >
+                          {p.image_url ? (
+                            <div className="relative">
+                              <img
+                                src={p.image_url}
+                                alt={p.name}
+                                loading="lazy"
+                                width={1024}
+                                height={768}
+                                className="h-44 w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
+                              />
+                              <span className="absolute top-3 left-3">
+                                <StatusBadge
+                                  label={p.status}
+                                  className="bg-background/90 backdrop-blur"
+                                />
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="bg-accent/30 relative flex h-44 items-center justify-center">
+                              <Building2 className="text-muted-foreground h-12 w-12" />
+                              <span className="absolute top-3 left-3">
+                                <StatusBadge
+                                  label={p.status}
+                                  className="bg-background/90 backdrop-blur"
+                                />
+                              </span>
+                            </div>
+                          )}
+                        </Link>
+                        {canBulkSelect && (selection.showCheckboxes || checked) && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute bottom-2.5 left-2.5 z-10 flex items-center justify-center rounded-md bg-background/90 backdrop-blur p-1.5 shadow-sm border border-border/60"
+                          >
+                            <Checkbox
+                              checked={checked}
+                              onCheckedChange={() => selection.toggleItem(p.id)}
+                              aria-label={`Select property ${p.name}`}
                             />
-                            <span className="absolute top-3 left-3">
-                              <StatusBadge
-                                label={p.status}
-                                className="bg-background/90 backdrop-blur"
-                              />
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="bg-accent/30 relative flex h-44 items-center justify-center">
-                            <Building2 className="text-muted-foreground h-12 w-12" />
-                            <span className="absolute top-3 left-3">
-                              <StatusBadge
-                                label={p.status}
-                                className="bg-background/90 backdrop-blur"
-                              />
-                            </span>
                           </div>
                         )}
-                      </Link>
+                      </div>
 
                       <div className="absolute top-3 right-3 z-10">
                         <DropdownMenu>
@@ -445,15 +477,6 @@ function PropertiesPage() {
                       </div>
 
                       <div className="p-4 flex items-start gap-2.5">
-                        {canAssign && (
-                          <div className="pt-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                            <Checkbox
-                              checked={checked}
-                              onCheckedChange={() => selection.toggleItem(p.id)}
-                              aria-label={`Select property ${p.name}`}
-                            />
-                          </div>
-                        )}
                         <Link
                           to="/app/properties/$propertyId"
                           params={{ propertyId: p.id }}

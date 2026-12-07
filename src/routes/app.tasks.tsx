@@ -50,8 +50,9 @@ import { formatDate, formatTime, parseDbUtcTimestamp } from "@/lib/format";
 import { getOverdueDays } from "@/lib/date-utils";
 import { TaskDialog } from "@/components/crm/TaskDialog";
 import { AssignTaskDialog } from "@/components/crm/AssignTaskDialog";
-import { BulkSelectionBar } from "@/components/crm/BulkSelectionBar";
+import { BulkSelectionBar, SelectModeToggle } from "@/components/crm/BulkSelectionBar";
 import { BulkAssignDialog } from "@/components/crm/BulkAssignDialog";
+import { BulkDeleteDialog } from "@/components/crm/BulkDeleteDialog";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/app/tasks")({
@@ -79,12 +80,14 @@ function TasksPage() {
       dbRole === "owner" ||
       dbRole === "manager" ||
       dbRole === "super_admin");
+  const canBulkSelect = !isViewingAs;
 
   const [titleInput, setTitleInput] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [assigningTask, setAssigningTask] = useState<Task | null>(null);
   const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   // Live filter states
   const [q, setQ] = useState("");
@@ -372,14 +375,17 @@ function TasksPage() {
         )}
       </div>
 
-      {canAssign && (
+      {canBulkSelect && (
         <BulkSelectionBar
           selectedCount={selection.selectedCount}
+          selectionMode={selection.selectionMode}
           visibleIds={visibleTaskIds}
           allFilteredIds={allFilteredTaskIds}
           selectedVisibleCount={selection.countSelectedIn(allFilteredTaskIds)}
+          isAllPageSelected={selection.isAllSelected(visibleTaskIds)}
           entitySingular="task"
           entityPlural="tasks"
+          onTogglePage={() => selection.toggleAll(visibleTaskIds)}
           onSelectAllFiltered={() => selection.selectAll(allFilteredTaskIds)}
           onClearSelection={() => selection.deselectAll()}
           onKeepVisibleOnly={() =>
@@ -388,15 +394,29 @@ function TasksPage() {
             )
           }
           actions={
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 text-xs"
-              onClick={() => setBulkAssignOpen(true)}
-            >
-              <Users className="mr-1.5 h-3.5 w-3.5" />
-              Assign / Reassign
-            </Button>
+            <>
+              {canAssign && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => setBulkAssignOpen(true)}
+                >
+                  <Users className="mr-1.5 h-3.5 w-3.5" />
+                  Assign / Reassign
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Delete
+              </Button>
+            </>
           }
         />
       )}
@@ -404,6 +424,13 @@ function TasksPage() {
       <BulkAssignDialog
         open={bulkAssignOpen}
         onOpenChange={setBulkAssignOpen}
+        entityType="task"
+        selectedIds={selection.selectedIds}
+        onSuccess={() => selection.deselectAll()}
+      />
+      <BulkDeleteDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
         entityType="task"
         selectedIds={selection.selectedIds}
         onSuccess={() => selection.deselectAll()}
@@ -455,9 +482,6 @@ function TasksPage() {
             },
           ];
 
-          const allVisibleSelected = selection.isAllSelected(visibleTaskIds);
-          const someVisibleSelected = selection.isIndeterminate(visibleTaskIds);
-
           return (
             <div className="space-y-4">
               <div className="rounded-xl border border-border bg-card overflow-hidden">
@@ -471,23 +495,17 @@ function TasksPage() {
                   entitySingular="task"
                   entityPlural="tasks"
                   leftExtra={
-                    canAssign && visibleTaskIds.length > 0 ? (
-                      <label className="flex items-center gap-2 cursor-pointer select-none">
-                        <Checkbox
-                          checked={
-                            allVisibleSelected
-                              ? true
-                              : someVisibleSelected
-                                ? "indeterminate"
-                                : false
+                    canBulkSelect && visibleTaskIds.length > 0 ? (
+                      <SelectModeToggle
+                        active={selection.selectionMode || selection.selectedCount > 0}
+                        onToggle={() => {
+                          if (selection.selectedCount > 0 || selection.selectionMode) {
+                            selection.deselectAll();
+                          } else {
+                            selection.toggleSelectionMode();
                           }
-                          onCheckedChange={() => selection.toggleAll(visibleTaskIds)}
-                          aria-label="Select all visible tasks"
-                        />
-                        <span className="text-xs font-medium text-foreground">
-                          {allVisibleSelected ? "Deselect page" : "Select page"}
-                        </span>
-                      </label>
+                        }}
+                      />
                     ) : null
                   }
                 />
@@ -530,7 +548,7 @@ function TasksPage() {
                               (checked ? " bg-primary/5" : "")
                             }
                           >
-                            {canAssign && (
+                            {canBulkSelect && selection.showCheckboxes && (
                               <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
                                 <Checkbox
                                   checked={checked}

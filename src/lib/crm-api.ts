@@ -51,6 +51,7 @@ import {
 import {
   listMembersFn,
   bulkAssignRecordsFn,
+  bulkDeleteRecordsFn,
   listCustomersFn,
   getCustomerFn,
   createCustomerFn,
@@ -127,6 +128,7 @@ import {
   type Member,
   type BulkAssignEntityType,
   type BulkAssignResult,
+  type BulkDeleteResult,
   type PlatformSettings,
   type DashboardData,
   type SearchResult,
@@ -191,6 +193,7 @@ export type {
   Member,
   BulkAssignEntityType,
   BulkAssignResult,
+  BulkDeleteResult,
   InvoiceLineInput,
   PlatformSettings,
   DashboardData,
@@ -326,6 +329,14 @@ export async function bulkAssignRecords(input: {
   assignedTo: string | null;
 }): Promise<BulkAssignResult> {
   return bulkAssignRecordsFn({ data: input });
+}
+
+export async function bulkDeleteRecords(input: {
+  workspaceId?: string;
+  entityType: BulkAssignEntityType;
+  ids: string[];
+}): Promise<BulkDeleteResult> {
+  return bulkDeleteRecordsFn({ data: input });
 }
 
 /* -------------------------------- customers ------------------------------- */

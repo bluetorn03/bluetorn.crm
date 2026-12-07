@@ -15,8 +15,8 @@ interface DisplayRecordsHeaderProps {
 }
 
 /**
- * Unified top summary & "Display records" limit selector bar.
- * Defaults to 10 records and automatically includes the total record count
+ * Compact top summary & "Display" limit selector bar.
+ * Defaults to 10 records and automatically appends the total record count
  * when totalCount > 100.
  */
 export function DisplayRecordsHeader({
@@ -34,22 +34,21 @@ export function DisplayRecordsHeader({
   const label = totalCount === 1 ? entitySingular : entityPlural;
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-border bg-muted/30 text-xs">
-      <div className="flex flex-wrap items-center gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2 border-b border-border bg-muted/30 text-xs">
+      <div className="flex flex-wrap items-center gap-2.5">
         {leftExtra}
 
-        <span className="text-muted-foreground">
+        <span className="text-muted-foreground whitespace-nowrap">
           {totalCount > 10 ? (
             <>
-              Showing{" "}
               <strong className="text-foreground">
                 {startItem}–{endItem}
               </strong>{" "}
-              of Total: <strong className="text-foreground">{totalCount}</strong> {label}
+              of <strong className="text-foreground">{totalCount}</strong>
             </>
           ) : (
             <>
-              Showing <strong className="text-foreground">{totalCount}</strong> {label}
+              <strong className="text-foreground">{totalCount}</strong> {label}
             </>
           )}
         </span>
@@ -60,7 +59,7 @@ export function DisplayRecordsHeader({
               aria-label="Display records"
               value={String(pageSize)}
               onChange={(e) => onPageSizeChange(Number(e.target.value))}
-              className="rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-7"
+              className="rounded-md border border-border bg-background px-2 py-0.5 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer h-7"
             >
               {pageSizeOptions.map((opt) => (
                 <option key={opt} value={opt}>
@@ -68,7 +67,7 @@ export function DisplayRecordsHeader({
                 </option>
               ))}
             </select>
-            <span className="text-muted-foreground whitespace-nowrap">Display records</span>
+            <span className="text-muted-foreground whitespace-nowrap">Display</span>
           </div>
         )}
       </div>
@@ -88,25 +87,19 @@ interface PaginationFooterProps {
 }
 
 /**
- * Clean pagination footer shown whenever filtered records exceed the selected page size.
+ * Compact pagination footer shown whenever filtered records exceed the selected page size.
  */
 export function PaginationFooter({
   page,
   totalPages,
-  totalCount,
-  startItem,
-  endItem,
   onPageChange,
 }: PaginationFooterProps) {
   if (totalPages <= 1) return null;
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-muted/20 px-4 py-2.5 text-xs">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-4 py-2 text-xs">
       <span className="text-muted-foreground">
-        Showing <strong className="text-foreground">{startItem}</strong>–
-        <strong className="text-foreground">{endItem}</strong> of{" "}
-        <strong className="text-foreground">{totalCount}</strong> records · Page{" "}
-        <strong className="text-foreground">{page}</strong> of{" "}
+        Page <strong className="text-foreground">{page}</strong> of{" "}
         <strong className="text-foreground">{totalPages}</strong>
       </span>
       <div className="flex items-center gap-1.5">
